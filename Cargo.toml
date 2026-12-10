@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = ["common"]
+# firmware/ is a separate Cargo root: it cross-compiles for thumbv7em and
+# needs its own .cargo/config.toml and [profile] settings.
+exclude = ["firmware"]

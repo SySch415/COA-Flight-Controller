@@ -1,0 +1,12 @@
+[build]
+# Cortex-M7 with hardware single-precision FPU ("hf" = hard-float ABI).
+target = "thumbv7em-none-eabihf"
+
+[target.thumbv7em-none-eabihf]
+# `cargo run` flashes over the Nucleo's ST-LINK and streams defmt logs back.
+# Chip name as listed by `probe-rs chip list`. Change to STM32F722RE for the PCB.
+runner = "probe-rs run --chip STM32F722ZE"
+
+[env]
+# Compile-time log filter: anything below this level is removed from the binary.
+DEFMT_LOG = "debug"

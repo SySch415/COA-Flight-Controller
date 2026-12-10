@@ -1,0 +1,9 @@
+# Cargo build output (root workspace and firmware/ each have their own)
+target/
+
+# Python tooling (tools/)
+tools/.venv/
+__pycache__/
+
+# Run logs and large captures; commit summaries in docs/, not raw dumps
+*.log

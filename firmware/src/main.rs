@@ -39,8 +39,8 @@ async fn main(_spawner: Spawner) {
         // CPU cycles in 500 ms of embassy-time. wrapping_sub: CYCCNT is
         // 32-bit and wraps every ~19.9 s at 216 MHz.
         let measured_hz = c1.wrapping_sub(c0) * 2;
-        let err_ppm = (measured_hz as i64 - board::SYSCLK_HZ as i64) * 1_000_000
-            / board::SYSCLK_HZ as i64;
+        let err_ppm =
+            (measured_hz as i64 - board::SYSCLK_HZ as i64) * 1_000_000 / board::SYSCLK_HZ as i64;
         if err_ppm.abs() > 1000 {
             warn!("SYSCLK check: {} Hz ({} ppm)", measured_hz, err_ppm);
         } else {

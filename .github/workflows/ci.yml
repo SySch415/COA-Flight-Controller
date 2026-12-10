@@ -1,0 +1,80 @@
+# .github/workflows/ci.yml
+#
+# Layout:
+#   Cargo.toml  root workspace (members: common), shared Cargo.lock + target/
+#   common/     host-testable no_std crate
+#   firmware/   Embassy app, separate Cargo root; toolchain pinned by
+#               firmware/rust-toolchain.toml, linker args from build.rs
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Don't set RUSTFLAGS: changing it invalidates the cache. Use -D warnings on clippy.
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: rustfmt
+      - name: rustfmt (workspace)
+        run: cargo fmt --all --check
+      - name: rustfmt (firmware)
+        working-directory: firmware # rust-toolchain.toml installs 1.94.1 + rustfmt
+        run: cargo fmt --check
+
+  common:
+    name: common (host tests + clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - name: clippy
+        run: cargo clippy -p common --all-targets -- -D warnings
+      - name: test
+        run: cargo test -p common
+
+  firmware:
+    name: firmware (thumbv7em build + clippy)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: firmware
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binutils
+      - name: clippy
+        run: cargo clippy --release -- -D warnings
+      - name: build
+        run: cargo build --release
+      - name: size report
+        run: |
+          echo '### Firmware size (release)' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cargo size --release -- -A | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

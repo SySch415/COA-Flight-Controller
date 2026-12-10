@@ -3,7 +3,7 @@
 
 mod board;
 
-use defmt::info;
+use defmt::{info, warn};
 use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
 use {defmt_rtt as _, panic_probe as _};
@@ -12,14 +12,44 @@ use board::Board;
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
-    let p = embassy_stm32::init(Default::default());
-    let mut board = Board::new(p.PB0);
+    let p = embassy_stm32::init(board::clock_config());
 
+    // Core peripherals (SCB, DWT, ...) belong to cortex-m, not embassy.
+    // `take()` returns Some only the first time, so this can't be done twice.
+    let mut cp = cortex_m::Peripherals::take().unwrap();
+    // Instruction cache only. The data cache stays OFF until DMA buffers are
+    // placed so cache coherency can't corrupt SPI transfers.
+    cp.SCB.enable_icache();
+    // DWT cycle counter: counts CPU clock cycles, used to verify SYSCLK.
+    cp.DCB.enable_trace();
+    cp.DWT.enable_cycle_counter();
+
+    let clocks = embassy_stm32::rcc::clocks(&p.RCC);
+    info!("clocks: {}", clocks);
+
+    let mut board = Board::new(p.PB0);
     info!("coa_fc firmware up");
 
     loop {
-        board.led_status.toggle();
-        info!("tick, uptime = {} us", Instant::now().as_micros());
+        let c0 = cortex_m::peripheral::DWT::cycle_count();
         Timer::after_millis(500).await;
+        let c1 = cortex_m::peripheral::DWT::cycle_count();
+        board.led_status.toggle();
+
+        // CPU cycles in 500 ms of embassy-time. wrapping_sub: CYCCNT is
+        // 32-bit and wraps every ~19.9 s at 216 MHz.
+        let measured_hz = c1.wrapping_sub(c0) * 2;
+        let err_ppm =
+            (measured_hz as i64 - board::SYSCLK_HZ as i64) * 1_000_000 / board::SYSCLK_HZ as i64;
+        if err_ppm.abs() > 1000 {
+            warn!("SYSCLK check: {} Hz ({} ppm)", measured_hz, err_ppm);
+        } else {
+            info!(
+                "uptime {} us, SYSCLK {} Hz ({} ppm)",
+                Instant::now().as_micros(),
+                measured_hz,
+                err_ppm
+            );
+        }
     }
 }

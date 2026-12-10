@@ -2,8 +2,9 @@
 #![no_main]
 
 mod board;
+mod imu;
 
-use defmt::{info, warn};
+use defmt::{error, info, warn};
 use embassy_executor::Spawner;
 use embassy_time::{Instant, Timer};
 use {defmt_rtt as _, panic_probe as _};
@@ -27,8 +28,14 @@ async fn main(_spawner: Spawner) {
     let clocks = embassy_stm32::rcc::clocks(&p.RCC);
     info!("clocks: {}", clocks);
 
-    let mut board = Board::new(p.PB0);
-    info!("coa_fc firmware up");
+    // board owns every peripheral now; p is used up.
+    let mut board = Board::new(p);
+    info!("COA firmware up");
+
+    match imu::check_whoami(&mut board.imu_spi).await {
+        Ok(()) => info!("IMU: WHO_AM_I ok (0x73)"),
+        Err(e) => error!("IMU: WHO_AM_I failed: {}", e),
+    }
 
     loop {
         let c0 = cortex_m::peripheral::DWT::cycle_count();

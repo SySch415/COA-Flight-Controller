@@ -29,7 +29,7 @@ There is no control, servos, baro, or flash logging yet. This milestone builds t
 | CH5 | SPI MISO | Bus decode |
 | CH6 | SPI CS | Bus decode, transaction framing |
 
-- Timing measurements (criteria 1, 3, 4): ≥ 1 MS/s sample rate is enough for µs-level jitter.
+- Timing measurements (criteria 1, 3, 4): use ≥ 24 MS/s. Wake latency is ~2 µs; at ≤ 1 MS/s INT1 and the read markers land in the same sample and look simultaneous.
 - SPI decode: sample at ≥ 4× the SPI clock. Cheap 24 MS/s analyzers decode reliably up to ~6 MHz SPI, so decode at a lower SPI clock if needed and measure timing at the full clock.
 - Long runs: use short analyzer captures (10–60 s) for timing. Use firmware sequence numbers for the 10-minute dropped-sample test (criterion 2).
 
@@ -63,7 +63,7 @@ Rule: anything that does not touch hardware goes in `common/` and gets unit test
 
 - Gyro: ±2000 dps
 - Accel (low-g): ±16 g
-- ODR: 960 Hz (both)
+- ODR: 960 Hz nominal (both). The real rate is set by the IMU's internal oscillator: ODR = 960 × (1 + 0.0013 × FREQ_FINE), FREQ_FINE = register 0x4F (signed, per chip). Breadboard unit: FREQ_FINE = −12 → 945.0 Hz. Firmware and GNC use measured Δt, never 1/960.
 - Data-ready on INT1
 - SPI: start at 1–2 MHz on breadboard wires, then raise toward 8–10 MHz once the data is clean
 - The IMU gets its own SPI bus (SPI1). Later sensors and flash share a second bus.
@@ -72,8 +72,8 @@ Rule: anything that does not touch hardware goes in `common/` and gets unit test
 
 | # | Criterion | Pass condition |
 |---|---|---|
-| 1 | Sample rate | 960 Hz ±1%, measured on the logic analyzer |
-| 2 | No dropped samples | Zero sequence-number gaps over a 10-minute run |
+| 1 | Sample rate | Within ±0.2% of 960 × (1 + 0.0013 × FREQ_FINE), averaged over ≥ 1000 periods on the logic analyzer; FREQ_FINE read and logged at boot |
+| 2 | No dropped samples | Zero sequence-number gaps and zero timestamp gaps > 1.5 periods over a 10-minute run (a missed INT1 edge never increments `seq`) |
 | 3 | Jitter | Read-start GPIO period jitter < 20 µs peak-to-peak with the dummy load running |
 | 4 | Latency | INT1 edge → sample in RAM < 200 µs |
 | 5 | Load isolation | Criteria 2–4 still pass with the low-priority task at ~100% CPU |

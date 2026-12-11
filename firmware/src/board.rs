@@ -1,21 +1,19 @@
-//! Every pin and peripheral assignment for the NUCLEO-F722ZE lives here.
-//! Moving to the perfboard or the F722RET6 PCB should only change this file.
+//! All pin and peripheral assignments. A board change should only touch this file.
 
-use embassy_stm32::gpio::{Level, Output, Speed};
+use embassy_stm32::exti::{self, ExtiInput};
+use embassy_stm32::gpio::{Level, Output, Pull, Speed};
+use embassy_stm32::mode::Async;
 use embassy_stm32::rcc::{
     AHBPrescaler, APBPrescaler, Hse, HseMode, Pll, PllMul, PllPDiv, PllPreDiv, PllQDiv, PllSource,
     Sysclk,
 };
+use embassy_stm32::spi::{self, Spi, mode::Master};
 use embassy_stm32::time::Hertz;
-use embassy_stm32::{Config, Peri, peripherals};
+use embassy_stm32::{Config, Peripherals, bind_interrupts, dma, interrupt, peripherals};
+use embassy_time::Delay;
+use embedded_hal_bus::spi::ExclusiveDevice;
 
-/// Expected core clock. `main` checks the real value against this at boot.
-pub const SYSCLK_HZ: u32 = 216_000_000;
-
-/// Clock tree for the NUCLEO-F722ZE.
-///
-/// Source: 8 MHz from the ST-LINK's MCO into PH0 (HSE bypass mode, no crystal).
-/// The custom PCB will likely use a crystal (`HseMode::Oscillator`) instead.
+/// Clock tree. HSE = 8 MHz from the ST-LINK MCO (bypass mode).
 ///
 /// ```text
 /// HSE 8 MHz ─/M=4─► 2 MHz ─×N=216─► VCO 432 MHz ─┬─/P=2─► SYSCLK 216 MHz
@@ -33,32 +31,100 @@ pub fn clock_config() -> Config {
     });
     rcc.pll_src = PllSource::HSE;
     rcc.pll = Some(Pll {
-        prediv: PllPreDiv::DIV4, // VCO input must be 1–2.1 MHz
-        mul: PllMul::MUL216,     // VCO must be 100–432 MHz
+        prediv: PllPreDiv::DIV4,
+        mul: PllMul::MUL216,
         divp: Some(PllPDiv::DIV2),
         divq: Some(PllQDiv::DIV9),
         divr: None,
     });
     rcc.sys = Sysclk::PLL1_P;
     rcc.ahb_pre = AHBPrescaler::DIV1;
-    rcc.apb1_pre = APBPrescaler::DIV4; // APB1 max 54 MHz
-    rcc.apb2_pre = APBPrescaler::DIV2; // APB2 max 108 MHz
+    rcc.apb1_pre = APBPrescaler::DIV4;
+    rcc.apb2_pre = APBPrescaler::DIV2;
 
     config
 }
 
-/// Board resources, already configured, handed to tasks by `main`.
+// SPI1 DMA: TX = DMA2 stream 3, RX = DMA2 stream 2 (embassy names them CHn).
+// EXTI lines 10-15 share one interrupt; PF12 (IMU INT1) is line 12.
+bind_interrupts!(struct Irqs {
+    DMA2_STREAM2 => dma::InterruptHandler<peripherals::DMA2_CH2>;
+    DMA2_STREAM3 => dma::InterruptHandler<peripherals::DMA2_CH3>;
+    EXTI15_10 => exti::InterruptHandler<interrupt::typelevel::EXTI15_10>;
+});
+
+/// IMU SPI clock: 108 MHz / 64. Use an exact divider value; embassy can round up.
+pub const IMU_SPI_HZ: u32 = 1_687_500;
+
+/// SPI1 bus + IMU chip select.
+pub type ImuSpi = ExclusiveDevice<Spi<'static, Async, Master>, Output<'static>, Delay>;
+
+/// Configured board resources.
 pub struct Board {
-    /// LD1 (green). Status heartbeat.
+    /// LD1 status heartbeat.
     pub led_status: Output<'static>,
+    /// LSM6DSV320X on SPI1.
+    pub imu_spi: ImuSpi,
+    /// IMU data-ready (INT1), rising edge per sample.
+    pub imu_int1: ExtiInput<'static, Async>,
+    /// Analyzer marker: high while a sample read is in progress.
+    pub t_read_start: Output<'static>,
+    /// Analyzer marker: toggles each time a sample read finishes.
+    pub t_read_end: Output<'static>,
 }
 
 impl Board {
-    /// Consumes the peripherals it needs and configures them into a safe
-    /// power-up state (LED off).
-    pub fn new(led_pin: Peri<'static, peripherals::PB0>) -> Self {
+    /// NUCLEO-F722ZE wiring (UM1974 Table 18):
+    ///
+    /// | Signal   | MCU  | Header       |
+    /// |----------|------|--------------|
+    /// | LD1      | PB0  | on-board     |
+    /// | SPI1 SCK | PA5  | CN7-10 (D13) |
+    /// | SPI1 MISO| PA6  | CN7-12 (D12) |
+    /// | SPI1 MOSI| PA7  | CN7-14 (D11) |
+    /// | IMU CS   | PD14 | CN7-16 (D10) |
+    /// | IMU INT1 | PF12 | CN7-20 (D8)  |
+    /// | T start  | PF13 | CN10-2 (D7)  |
+    /// | T end    | PF14 | CN10-8 (D4)  |
+    pub fn new(p: Peripherals) -> Self {
+        let led_status = Output::new(p.PB0, Level::Low, Speed::Low);
+
+        // CS starts high (deselected) before the bus clocks.
+        let imu_cs = Output::new(p.PD14, Level::High, Speed::VeryHigh);
+
+        let mut spi_cfg = spi::Config::default();
+        spi_cfg.mode = spi::MODE_3; // CPOL=1, CPHA=1
+        spi_cfg.frequency = Hertz(IMU_SPI_HZ);
+        spi_cfg.miso_pull = Pull::Up; // no device reads 0xFF, not noise
+
+        let spi1 = Spi::new(
+            p.SPI1,     // peripheral
+            p.PA5,      // SCK
+            p.PA7,      // MOSI
+            p.PA6,      // MISO
+            p.DMA2_CH3, // TX DMA
+            p.DMA2_CH2, // RX DMA
+            Irqs,       // DMA IRQ bindings
+            spi_cfg,    // config
+        );
+
+        // Bus + CS -> SpiDevice that toggles CS around each transfer.
+        // Output's error type is Infallible, so `let Ok` needs no `else`;
+        // a fallible CS pin would make this a compile error, not a panic.
+        let Ok(imu_spi) = ExclusiveDevice::new(spi1, imu_cs, Delay);
+
+        // INT1 is push-pull from the IMU; pull-down keeps it low if unwired.
+        let imu_int1 = ExtiInput::new(p.PF12, p.EXTI12, Pull::Down, Irqs);
+
+        let t_read_start = Output::new(p.PF13, Level::Low, Speed::VeryHigh);
+        let t_read_end = Output::new(p.PF14, Level::Low, Speed::VeryHigh);
+
         Self {
-            led_status: Output::new(led_pin, Level::Low, Speed::Low),
+            led_status,
+            imu_spi,
+            imu_int1,
+            t_read_start,
+            t_read_end,
         }
     }
 }

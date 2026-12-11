@@ -65,3 +65,8 @@ Gap detection + logging jitter, 2026-12-10:
   - Logs on: marker 82–84 µs (two ~40 µs frames). CH1 period 1032.75–1083.25 µs → **50.5 µs p-p, fails criterion 3**. All 3 outliers (wake latency 27.7 µs; reads 112 and 133 µs) are 3.50 s apart and overlap a marker pulse.
   - INT1 itself: 1057.83–1058.00 µs. The IMU is clean; the jitter is ours.
 - **Rule:** nothing at thread priority may mask interrupts for more than a few µs. Sample streaming cannot go through defmt/RTT; normal logging is limited to a short integer-only line at ≤ 1 Hz.
+
+UART streaming + status packet, 2026-12-11:
+- Samples (type 0x01) and a 1 Hz status packet (type 0x02) on USART3 at 921600 baud. defmt logs at boot only.
+- 10-min run (`tools/stream.py --seconds 600`): 567173 samples, 945.263 Hz, 0 seq gaps, 0 t gaps, 0 decode errors; firmware timeouts, read errors, gaps, drops, tx errors all +0. **Criterion 2 passes.**
+- One 14.9 ms gap (fw `gaps +1`, no seq gap) in an earlier run. Not reproduced; cause unknown.

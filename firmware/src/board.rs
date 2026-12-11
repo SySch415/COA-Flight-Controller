@@ -1,5 +1,6 @@
 //! All pin and peripheral assignments. A board change should only touch this file.
 
+use embassy_stm32::exti::{self, ExtiInput};
 use embassy_stm32::gpio::{Level, Output, Pull, Speed};
 use embassy_stm32::mode::Async;
 use embassy_stm32::rcc::{
@@ -8,7 +9,7 @@ use embassy_stm32::rcc::{
 };
 use embassy_stm32::spi::{self, Spi, mode::Master};
 use embassy_stm32::time::Hertz;
-use embassy_stm32::{Config, Peripherals, bind_interrupts, dma, peripherals};
+use embassy_stm32::{Config, Peripherals, bind_interrupts, dma, interrupt, peripherals};
 use embassy_time::Delay;
 use embedded_hal_bus::spi::ExclusiveDevice;
 
@@ -48,9 +49,11 @@ pub fn clock_config() -> Config {
 }
 
 // SPI1 DMA: TX = DMA2 stream 3, RX = DMA2 stream 2 (embassy names them CHn).
+// EXTI lines 10-15 share one interrupt; PF12 (IMU INT1) is line 12.
 bind_interrupts!(struct Irqs {
     DMA2_STREAM2 => dma::InterruptHandler<peripherals::DMA2_CH2>;
     DMA2_STREAM3 => dma::InterruptHandler<peripherals::DMA2_CH3>;
+    EXTI15_10 => exti::InterruptHandler<interrupt::typelevel::EXTI15_10>;
 });
 
 /// IMU SPI clock: 108 MHz / 64. Use an exact divider value; embassy can round up.
@@ -65,6 +68,12 @@ pub struct Board {
     pub led_status: Output<'static>,
     /// LSM6DSV320X on SPI1.
     pub imu_spi: ImuSpi,
+    /// IMU data-ready (INT1), rising edge per sample.
+    pub imu_int1: ExtiInput<'static, Async>,
+    /// Analyzer marker: high while a sample read is in progress.
+    pub t_read_start: Output<'static>,
+    /// Analyzer marker: toggles each time a sample read finishes.
+    pub t_read_end: Output<'static>,
 }
 
 impl Board {
@@ -77,6 +86,9 @@ impl Board {
     /// | SPI1 MISO| PA6  | CN7-12 (D12) |
     /// | SPI1 MOSI| PA7  | CN7-14 (D11) |
     /// | IMU CS   | PD14 | CN7-16 (D10) |
+    /// | IMU INT1 | PF12 | CN7-20 (D8)  |
+    /// | T start  | PF13 | CN10-2 (D7)  |
+    /// | T end    | PF14 | CN10-8 (D4)  |
     pub fn new(p: Peripherals) -> Self {
         let led_status = Output::new(p.PB0, Level::Low, Speed::Low);
 
@@ -104,9 +116,18 @@ impl Board {
         // a fallible CS pin would make this a compile error, not a panic.
         let Ok(imu_spi) = ExclusiveDevice::new(spi1, imu_cs, Delay);
 
+        // INT1 is push-pull from the IMU; pull-down keeps it low if unwired.
+        let imu_int1 = ExtiInput::new(p.PF12, p.EXTI12, Pull::Down, Irqs);
+
+        let t_read_start = Output::new(p.PF13, Level::Low, Speed::VeryHigh);
+        let t_read_end = Output::new(p.PF14, Level::Low, Speed::VeryHigh);
+
         Self {
             led_status,
             imu_spi,
+            imu_int1,
+            t_read_start,
+            t_read_end,
         }
     }
 }

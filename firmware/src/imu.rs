@@ -1,5 +1,10 @@
 //! LSM6DSV320X access.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use embassy_stm32::exti::ExtiInput;
+use embassy_stm32::gpio::Output;
+use embassy_stm32::mode::Async;
 use embassy_time::{Delay, Duration, with_timeout};
 use lsm::prelude::*;
 use lsm6dsv320x_rs::asynchronous as lsm;
@@ -11,6 +16,14 @@ const READ_TIMEOUT: Duration = Duration::from_millis(5);
 
 /// Max time for the whole configuration sequence.
 const CONFIG_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Max wait for INT1: ~5 sample periods at 960 Hz.
+const INT1_TIMEOUT: Duration = Duration::from_millis(5);
+
+/// INT1 rising edges seen. Written by imu_task, read by lower priorities.
+pub static INT1_EDGES: AtomicU32 = AtomicU32::new(0);
+/// INT1 waits that timed out (IMU stopped or unwired).
+pub static INT1_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, defmt::Format)]
 pub enum ImuError {
@@ -114,4 +127,31 @@ pub async fn read_raw(spi: &mut ImuSpi) -> Result<([i16; 3], [i16; 3]), ImuError
     with_timeout(READ_TIMEOUT, read)
         .await
         .map_err(|_| ImuError::Timeout)?
+}
+
+/// High-priority IMU loop: one iteration per INT1 data-ready pulse.
+#[embassy_executor::task]
+pub async fn imu_task(
+    mut int1: ExtiInput<'static, Async>,
+    mut t_start: Output<'static>,
+    mut t_end: Output<'static>,
+) {
+    loop {
+        if with_timeout(INT1_TIMEOUT, int1.wait_for_rising_edge())
+            .await
+            .is_err()
+        {
+            INT1_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        t_start.set_high();
+        // Piece 3: burst read + timestamp go here.
+        t_start.set_low();
+        // Toggle, not pulse: every edge on this pin is one read end, wide
+        // enough for any analyzer sample rate.
+        t_end.toggle();
+
+        INT1_EDGES.fetch_add(1, Ordering::Relaxed);
+    }
 }

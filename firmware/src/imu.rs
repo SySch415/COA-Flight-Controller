@@ -95,9 +95,10 @@ pub async fn configure(spi: &mut ImuSpi) -> Result<i8, ImuError> {
 
         // Pulsed, not latched: a missed sample can't leave INT1 stuck high.
         sensor.data_ready_mode_set(DataReadyMode::Pulsed).await?;
-        // Gyro data-ready only: one edge per sample.
+        // Accel data-ready only: one edge per sample. Reading on gyro data-ready
+        // collides with the later accel register update (1-bit-shifted accel z).
         let route = PinInt1Route {
-            drdy_g: 1,
+            drdy_xl: 1,
             ..Default::default()
         };
         sensor.pin_int1_route_set(&route).await?;
@@ -164,11 +165,13 @@ pub async fn imu_task(
     mut int1: ExtiInput<'static, Async>,
     mut t_start: Output<'static>,
     mut t_end: Output<'static>,
+    mut debug_spike: Output<'static>,
     period_us: u32,
 ) {
     let mut seq: u32 = 0;
     // None until the first sample: no previous wake to compare against.
     let mut prev_wake: Option<Instant> = None;
+    let mut prev_z: Option<i16> = None;
 
     loop {
         if with_timeout(INT1_TIMEOUT, int1.wait_for_rising_edge())
@@ -206,6 +209,15 @@ pub async fn imu_task(
 
         match result {
             Ok((temp, gyro, accel)) => {
+                // DEBUG: analyzer trigger for the accel z spikes.
+                let z = accel[2];
+                if prev_z.is_some_and(|p| (z as i32 - p as i32).abs() > 500) {
+                    debug_spike.set_high();
+                } else {
+                    debug_spike.set_low();
+                }
+                prev_z = Some(z);
+
                 let sample = ImuSample {
                     seq,
                     t_us: t_wake.as_micros(),

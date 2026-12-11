@@ -76,6 +76,8 @@ pub struct Board {
     pub t_read_start: Output<'static>,
     /// Analyzer marker: toggles each time a sample read finishes.
     pub t_read_end: Output<'static>,
+    /// DEBUG: high after a read whose accel z jumped > 500 LSB.
+    pub debug_spike: Output<'static>,
     /// Sample stream to the PC: USART3 TX -> ST-LINK virtual COM port.
     pub stream_tx: UartTx<'static, Async>,
 }
@@ -93,6 +95,7 @@ impl Board {
     /// | IMU INT1 | PF12 | CN7-20 (D8)  |
     /// | T start  | PF13 | CN10-2 (D7)  |
     /// | T end    | PF14 | CN10-8 (D4)  |
+    /// | Debug    | PF15 | CN10-12 (D2) |
     /// | VCP TX   | PD8  | ST-LINK (UM1974 Table 9, SB5 ON) |
     pub fn new(p: Peripherals) -> Self {
         let led_status = Output::new(p.PB0, Level::Low, Speed::Low);
@@ -104,6 +107,7 @@ impl Board {
         spi_cfg.mode = spi::MODE_3; // CPOL=1, CPHA=1
         spi_cfg.frequency = Hertz(IMU_SPI_HZ);
         spi_cfg.miso_pull = Pull::Up; // no device reads 0xFF, not noise
+        spi_cfg.gpio_speed = Speed::Low;
 
         let spi1 = Spi::new(
             p.SPI1,     // peripheral
@@ -125,6 +129,7 @@ impl Board {
 
         let t_read_start = Output::new(p.PF13, Level::Low, Speed::VeryHigh);
         let t_read_end = Output::new(p.PF14, Level::Low, Speed::VeryHigh);
+        let debug_spike = Output::new(p.PF15, Level::Low, Speed::Low);
 
         let mut uart_cfg = usart::Config::default(); // 8N1
         uart_cfg.baudrate = STREAM_BAUD;
@@ -142,6 +147,7 @@ impl Board {
             imu_int1,
             t_read_start,
             t_read_end,
+            debug_spike,
             stream_tx,
         }
     }

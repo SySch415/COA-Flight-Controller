@@ -77,18 +77,11 @@ async fn main(_spawner: Spawner) {
 
     loop {
         Timer::after_millis(500).await;
-        // board.led_status.toggle();
+        board.led_status.toggle();
 
         let edges = imu::INT1_EDGES.load(Ordering::Relaxed);
         let int1_hz = edges.wrapping_sub(last_edges) * 2;
         last_edges = edges;
-
-        // swap(0): read this window's max and reset it in one step.
-        let read_us_max = imu::READ_US_MAX.swap(0, Ordering::Relaxed);
-        let dt_us_max = imu::DT_US_MAX.swap(0, Ordering::Relaxed);
-        let s = imu::LATEST.lock(|c| c.get());
-
-        board.led_status.set_high();
 
         info!(
             "INT1 {} Hz, timeouts {}, read errors {}, gaps {}, max read {} us, max dt {} us",
@@ -96,21 +89,8 @@ async fn main(_spawner: Spawner) {
             imu::INT1_TIMEOUTS.load(Ordering::Relaxed),
             imu::READ_ERRORS.load(Ordering::Relaxed),
             imu::GAPS.load(Ordering::Relaxed),
-            read_us_max,
-            dt_us_max,
+            imu::READ_US_MAX.swap(0, Ordering::Relaxed),
+            imu::DT_US_MAX.swap(0, Ordering::Relaxed),
         );
-        info!(
-            "  seq {} t {} us  temp {} C  gyro mdps [{}, {}, {}]  accel mg [{}, {}, {}]",
-            s.seq,
-            s.t_us,
-            from_lsb_to_celsius(s.temp),
-            from_fs2000_to_mdps(s.gyro[0]),
-            from_fs2000_to_mdps(s.gyro[1]),
-            from_fs2000_to_mdps(s.gyro[2]),
-            from_fs16_to_mg(s.accel[0]),
-            from_fs16_to_mg(s.accel[1]),
-            from_fs16_to_mg(s.accel[2]),
-        );
-        board.led_status.set_low();
     }
 }

@@ -3,8 +3,6 @@
 
 #![cfg_attr(not(test), no_std)] // applies no_std when build is not in test
 
-pub mod packet;
-
 /// One raw IMU sample, as read from the LSM6DSV320X output registers.
 /// Values are left as raw counts; scaling to dps / g happens elsewhere so the
 /// log keeps exactly what the sensor produced.

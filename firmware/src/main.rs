@@ -11,7 +11,6 @@ use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
 use embassy_time::Timer;
-use lsm6dsv320x_rs::asynchronous::{from_fs16_to_mg, from_fs2000_to_mdps, from_lsb_to_celsius};
 use {defmt_rtt as _, panic_probe as _};
 
 use board::Board;

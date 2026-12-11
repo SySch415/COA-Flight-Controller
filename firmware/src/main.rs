@@ -6,12 +6,12 @@ mod imu;
 
 use core::sync::atomic::Ordering;
 
-use defmt::{error, info, unwrap, warn};
+use defmt::{error, info, unwrap};
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
-use embassy_time::{Instant, Timer};
-use lsm6dsv320x_rs::asynchronous::{from_fs16_to_mg, from_fs2000_to_mdps};
+use embassy_time::Timer;
+use lsm6dsv320x_rs::asynchronous::{from_fs16_to_mg, from_fs2000_to_mdps, from_lsb_to_celsius};
 use {defmt_rtt as _, panic_probe as _};
 
 use board::Board;
@@ -53,55 +53,46 @@ async fn main(_spawner: Spawner) {
     // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);
     let high = EXECUTOR_HIGH.start(interrupt::UART4);
+    // SPI moves into the task: from here on only imu_task touches the IMU.
     high.spawn(unwrap!(imu::imu_task(
+        board.imu_spi,
         board.imu_int1,
         board.t_read_start,
         board.t_read_end,
     )));
 
-    // Temporary: print polled samples. Flat and still: accel ~(0, 0, 1000) mg, gyro ~0.
-    for _ in 0..100 {
-        match imu::read_raw(&mut board.imu_spi).await {
-            Ok((g, a)) => info!(
-                "gyro mdps [{}, {}, {}]  accel mg [{}, {}, {}]",
-                from_fs2000_to_mdps(g[0]),
-                from_fs2000_to_mdps(g[1]),
-                from_fs2000_to_mdps(g[2]),
-                from_fs16_to_mg(a[0]),
-                from_fs16_to_mg(a[1]),
-                from_fs16_to_mg(a[2]),
-            ),
-            Err(e) => error!("IMU: read failed: {}", e),
-        }
-        Timer::after_millis(100).await;
-    }
-
     let mut last_edges = imu::INT1_EDGES.load(Ordering::Relaxed);
+
     loop {
-        let c0 = cortex_m::peripheral::DWT::cycle_count();
         Timer::after_millis(500).await;
-        let c1 = cortex_m::peripheral::DWT::cycle_count();
         board.led_status.toggle();
 
         let edges = imu::INT1_EDGES.load(Ordering::Relaxed);
         let int1_hz = edges.wrapping_sub(last_edges) * 2;
         last_edges = edges;
 
-        // Cycles per 500 ms. CYCCNT is 32-bit and wraps (~20 s), hence wrapping_sub.
-        let measured_hz = c1.wrapping_sub(c0) * 2;
-        let err_ppm =
-            (measured_hz as i64 - board::SYSCLK_HZ as i64) * 1_000_000 / board::SYSCLK_HZ as i64;
-        if err_ppm.abs() > 1000 {
-            warn!("SYSCLK check: {} Hz ({} ppm)", measured_hz, err_ppm);
-        } else {
-            info!(
-                "uptime {} us, SYSCLK {} Hz ({} ppm), INT1 {} Hz, INT1 timeouts {}",
-                Instant::now().as_micros(),
-                measured_hz,
-                err_ppm,
-                int1_hz,
-                imu::INT1_TIMEOUTS.load(Ordering::Relaxed)
-            );
-        }
+        // swap(0): read this window's max and reset it in one step.
+        let read_us_max = imu::READ_US_MAX.swap(0, Ordering::Relaxed);
+        let s = imu::LATEST.lock(|c| c.get());
+
+        info!(
+            "INT1 {} Hz, timeouts {}, read errors {}, max read {} us",
+            int1_hz,
+            imu::INT1_TIMEOUTS.load(Ordering::Relaxed),
+            imu::READ_ERRORS.load(Ordering::Relaxed),
+            read_us_max,
+        );
+        info!(
+            "  seq {} t {} us  temp {} C  gyro mdps [{}, {}, {}]  accel mg [{}, {}, {}]",
+            s.seq,
+            s.t_us,
+            from_lsb_to_celsius(s.temp),
+            from_fs2000_to_mdps(s.gyro[0]),
+            from_fs2000_to_mdps(s.gyro[1]),
+            from_fs2000_to_mdps(s.gyro[2]),
+            from_fs16_to_mg(s.accel[0]),
+            from_fs16_to_mg(s.accel[1]),
+            from_fs16_to_mg(s.accel[2]),
+        );
     }
 }

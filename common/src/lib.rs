@@ -8,10 +8,12 @@
 /// log keeps exactly what the sensor produced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImuSample {
-    /// Increments by 1 per sample; a gap means a dropped sample.
+    /// Increments by 1 per INT1 edge; a gap means a failed read.
     pub seq: u32,
-    /// MCU timestamp of the data-ready edge, in microseconds since boot.
+    /// MCU time the IMU task woke (~2 µs after INT1), µs since boot.
     pub t_us: u64,
+    /// Die temperature, raw counts (256 LSB/°C, 0 = 25 °C).
+    pub temp: i16,
     /// Gyro X/Y/Z, raw counts.
     pub gyro: [i16; 3],
     /// Low-g accel X/Y/Z, raw counts.

@@ -1,17 +1,22 @@
 //! LSM6DSV320X access.
 
+use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use common::ImuSample;
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::gpio::Output;
 use embassy_stm32::mode::Async;
-use embassy_time::{Delay, Duration, with_timeout};
+use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_time::{Delay, Duration, Instant, with_timeout};
+use embedded_hal_async::spi::SpiDevice;
 use lsm::prelude::*;
 use lsm6dsv320x_rs::asynchronous as lsm;
 
 use crate::board::ImuSpi;
 
-/// Max time for one read (normally ~10 µs).
+/// Max time for one read (normally ~75 µs).
 const READ_TIMEOUT: Duration = Duration::from_millis(5);
 
 /// Max time for the whole configuration sequence.
@@ -114,28 +119,56 @@ pub async fn configure(spi: &mut ImuSpi) -> Result<(), ImuError> {
         .map_err(|_| ImuError::Timeout)?
 }
 
-/// Raw gyro and accel counts (X, Y, Z).
-pub async fn read_raw(spi: &mut ImuSpi) -> Result<([i16; 3], [i16; 3]), ImuError> {
-    let mut sensor = lsm::Lsm6dsv320x::new_spi(spi, Delay);
+/// SPI read command for OUT_TEMP_L (0x20): bit 7 set = read.
+const BURST_CMD: u8 = 0x80 | 0x20;
+/// Command byte + 14 data bytes (temp, gyro XYZ, accel XYZ).
+const BURST_LEN: usize = 15;
 
-    let read = async {
-        let gyro = sensor.angular_rate_raw_get().await?;
-        let accel = sensor.acceleration_raw_get().await?;
-        Ok::<_, ImuError>((gyro, accel))
-    };
+/// Burst reads that failed or timed out.
+pub static READ_ERRORS: AtomicU32 = AtomicU32::new(0);
+/// Longest burst read since main last cleared it, µs.
+pub static READ_US_MAX: AtomicU32 = AtomicU32::new(0);
+/// Most recent sample. Temporary: replaced by a Channel in the next step.
+pub static LATEST: Mutex<CriticalSectionRawMutex, Cell<ImuSample>> =
+    Mutex::new(Cell::new(ImuSample {
+        seq: 0,
+        t_us: 0,
+        temp: 0,
+        gyro: [0; 3],
+        accel: [0; 3],
+    }));
 
-    with_timeout(READ_TIMEOUT, read)
+/// One 14-byte burst from 0x20: temperature, gyro XYZ, accel XYZ.
+/// Returns (temp, gyro, accel) in raw counts.
+async fn read_burst(spi: &mut ImuSpi) -> Result<(i16, [i16; 3], [i16; 3]), ImuError> {
+    // Byte 0 goes out as the command; bytes 1..15 come back as data.
+    let mut buf = [0u8; BURST_LEN];
+    buf[0] = BURST_CMD;
+
+    with_timeout(READ_TIMEOUT, spi.transfer_in_place(&mut buf))
         .await
         .map_err(|_| ImuError::Timeout)?
+        .map_err(|_| ImuError::Bus)?;
+
+    // Little-endian i16 at byte offset i.
+    let word = |i: usize| i16::from_le_bytes([buf[i], buf[i + 1]]);
+    Ok((
+        word(1),
+        [word(3), word(5), word(7)],
+        [word(9), word(11), word(13)],
+    ))
 }
 
-/// High-priority IMU loop: one iteration per INT1 data-ready pulse.
+/// High-priority IMU loop: one burst read per INT1 data-ready pulse.
 #[embassy_executor::task]
 pub async fn imu_task(
+    mut spi: ImuSpi,
     mut int1: ExtiInput<'static, Async>,
     mut t_start: Output<'static>,
     mut t_end: Output<'static>,
 ) {
+    let mut seq: u32 = 0;
+
     loop {
         if with_timeout(INT1_TIMEOUT, int1.wait_for_rising_edge())
             .await
@@ -146,12 +179,33 @@ pub async fn imu_task(
         }
 
         t_start.set_high();
-        // Piece 3: burst read + timestamp go here.
+        let t_wake = Instant::now();
+        let result = read_burst(&mut spi).await;
+        let read_us = t_wake.elapsed().as_micros() as u32;
         t_start.set_low();
-        // Toggle, not pulse: every edge on this pin is one read end, wide
-        // enough for any analyzer sample rate.
+        // Toggle, not pulse: every edge on this pin is one read end.
         t_end.toggle();
 
         INT1_EDGES.fetch_add(1, Ordering::Relaxed);
+        READ_US_MAX.fetch_max(read_us, Ordering::Relaxed);
+
+        // seq counts edges, so a failed read leaves a gap.
+        seq = seq.wrapping_add(1);
+
+        match result {
+            Ok((temp, gyro, accel)) => {
+                let sample = ImuSample {
+                    seq,
+                    t_us: t_wake.as_micros(),
+                    temp,
+                    gyro,
+                    accel,
+                };
+                LATEST.lock(|s| s.set(sample));
+            }
+            Err(_) => {
+                READ_ERRORS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }

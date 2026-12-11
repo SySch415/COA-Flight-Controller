@@ -31,6 +31,8 @@ embassy-sync = { version = "0.9.0", features = ["defmt"] }
 
 # SPI device = bus + chip-select pin, as the embedded-hal SpiDevice trait.
 embedded-hal-bus = { version = "0.3.0", features = ["async"] }
+# SpiDevice trait, for the raw burst read.
+embedded-hal-async = "1.0.0"
 # ST's driver for the IMU (async API by default).
 lsm6dsv320x-rs = "2.1.0"
 

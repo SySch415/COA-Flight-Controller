@@ -13,9 +13,6 @@ use embassy_stm32::{Config, Peripherals, bind_interrupts, dma, interrupt, periph
 use embassy_time::Delay;
 use embedded_hal_bus::spi::ExclusiveDevice;
 
-/// Expected core clock.
-pub const SYSCLK_HZ: u32 = 216_000_000;
-
 /// Clock tree. HSE = 8 MHz from the ST-LINK MCO (bypass mode).
 ///
 /// ```text

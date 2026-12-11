@@ -54,6 +54,17 @@ jobs:
       - name: test
         run: cargo test -p common
 
+  tools:
+    name: tools (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: pip install pytest==9.2.0
+      - run: python -m pytest tools
+
   firmware:
     name: firmware (thumbv7em build + clippy)
     runs-on: ubuntu-latest

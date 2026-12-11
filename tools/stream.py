@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Read the firmware sample stream (USART3 -> ST-LINK VCP) and check it.
+
+    python3 tools/stream.py                          # live from /dev/ttyACM0, Ctrl-C to stop
+    python3 tools/stream.py --seconds 600            # 10-min run (M1 criterion 2)
+    python3 tools/stream.py --record run.bin         # also save raw bytes
+    python3 tools/stream.py --file run.bin           # replay a recording
+
+Wire format: see common/src/packet.rs. Frame = COBS(payload) + 0x00,
+payload = type u8 + body + CRC-16/CCITT-FALSE (LE). Standard library only.
+"""
+
+import argparse
+import os
+import select
+import struct
+import sys
+import termios
+import time
+import tty
+
+TYPE_SAMPLE = 0x01
+TYPE_STATUS = 0x02
+# type, seq, t_us (low 32 bits), temp, gyro xyz, accel xyz, crc
+SAMPLE = struct.Struct("<BIIh3h3hH")
+# type, 9 × u32, freq_fine i8, crc
+STATUS = struct.Struct("<B9IbH")
+STATUS_FIELDS = (
+    "t_us",
+    "int1_edges",
+    "int1_timeouts",
+    "read_errors",
+    "gaps",
+    "drops",
+    "tx_errors",
+    "read_us_max",
+    "dt_us_max",
+    "freq_fine",
+)
+# Any increase during a run fails it.
+FAULT_COUNTERS = ("int1_timeouts", "read_errors", "gaps", "drops", "tx_errors")
+GAP_FACTOR = 1.5  # dt above this many periods = missed sample(s)
+EARLY_FACTOR = 0.95
+
+
+class DecodeError(Exception):
+    pass
+
+
+def crc16(data: bytes) -> int:
+    """CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF. Check value b"123456789" -> 0x29B1."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) if crc & 0x8000 else (crc << 1)
+            crc &= 0xFFFF
+    return crc
+
+
+def cobs_decode(data: bytes) -> bytes:
+    """Decode one COBS block sequence (delimiter removed)."""
+    out = bytearray()
+    i = 0
+    while i < len(data):
+        code = data[i]
+        if code == 0:
+            raise DecodeError("cobs: zero code byte")
+        i += 1
+        n = code - 1
+        if i + n > len(data):
+            raise DecodeError("cobs: block runs past end")
+        out += data[i : i + n]
+        i += n
+        if code != 0xFF and i < len(data):
+            out.append(0)
+    return bytes(out)
+
+
+def decode(frame: bytes) -> tuple:
+    """Frame without delimiter -> ("sample" | "status", dict)."""
+    payload = cobs_decode(frame)
+    if len(payload) < 3:
+        raise DecodeError(f"length {len(payload)}")
+    if crc16(payload[:-2]) != int.from_bytes(payload[-2:], "little"):
+        raise DecodeError("crc")
+    typ = payload[0]
+    if typ == TYPE_SAMPLE:
+        if len(payload) != SAMPLE.size:
+            raise DecodeError(f"length {len(payload)}")
+        _, seq, t_us, temp, gx, gy, gz, ax, ay, az, _ = SAMPLE.unpack(payload)
+        return "sample", {
+            "seq": seq,
+            "t_us": t_us,
+            "temp": temp,
+            "gyro": (gx, gy, gz),
+            "accel": (ax, ay, az),
+        }
+    if typ == TYPE_STATUS:
+        if len(payload) != STATUS.size:
+            raise DecodeError(f"length {len(payload)}")
+        values = STATUS.unpack(payload)[1:-1]
+        return "status", dict(zip(STATUS_FIELDS, values))
+    raise DecodeError(f"type 0x{typ:02x}")
+
+
+def decode_sample(frame: bytes) -> dict:
+    kind, value = decode(frame)
+    if kind != "sample":
+        raise DecodeError(f"type {kind}")
+    return value
+
+
+def odr_hz(freq_fine: int) -> float:
+    """Same as common::odr_hz."""
+    return 960.0 * (1.0 + 0.0013 * freq_fine)
+
+
+class Checker:
+    """Running checks over decoded samples: rate, seq gaps, timestamp gaps."""
+
+    def __init__(self):
+        self.n = 0
+        self.errors = {}
+        self.seq_gaps = 0  # events
+        self.seq_missing = 0  # samples
+        self.t_gaps = 0
+        self.dt_min = None
+        self.dt_max = None
+        self.t_first = None
+        self.prev = None
+        self.t_wrap = 0  # added to the 32-bit t_us after each wrap
+        self.periods = []  # first dts, to estimate the period
+        self.last = None  # last decoded sample, for the live line
+        self.status_first = None
+        self.status_last = None
+
+    def add_status(self, st: dict):
+        if self.status_first is None:
+            self.status_first = st
+        self.status_last = st
+
+    def fw_faults(self) -> dict:
+        if self.status_first is None:
+            return {}
+        return {k: self.status_last[k] - self.status_first[k] for k in FAULT_COUNTERS}
+
+    def fw_summary(self) -> str:
+        st = self.status_last
+        if st is None:
+            return "fw: no status yet"
+        faults = ", ".join(f"{k} +{v}" for k, v in self.fw_faults().items())
+        return (
+            f"fw: {faults}, max read {st['read_us_max']} us, max dt {st['dt_us_max']} us, "
+            f"expected ODR {odr_hz(st['freq_fine']):.3f} Hz (FREQ_FINE {st['freq_fine']})"
+        )
+
+    def error(self, kind: str):
+        self.errors[kind] = self.errors.get(kind, 0) + 1
+
+    def period(self):
+        if len(self.periods) < 20:
+            return None
+        s = sorted(self.periods)
+        return s[len(s) // 2]  # median of the first dts
+
+    def add(self, s: dict) -> list:
+        """Returns event lines for gaps and early samples."""
+        events = []
+        if self.prev is not None and s["t_us"] < self.prev["t_raw"]:
+            self.t_wrap += 1 << 32
+        t = s["t_us"] + self.t_wrap
+        if self.prev is None:
+            self.t_first = t
+        else:
+            at = f"seq {s['seq']} t_us {s['t_us']} (+{(t - self.t_first) / 1e6:.3f} s)"
+            dseq = (s["seq"] - self.prev["seq"]) & 0xFFFFFFFF
+            if dseq != 1:
+                self.seq_gaps += 1
+                self.seq_missing += (dseq - 1) & 0xFFFFFFFF
+                events.append(f"SEQ GAP {at}: prev seq {self.prev['seq']}")
+            dt = t - self.prev["t"]
+            if len(self.periods) < 200:
+                self.periods.append(dt)
+            self.dt_min = dt if self.dt_min is None else min(self.dt_min, dt)
+            self.dt_max = dt if self.dt_max is None else max(self.dt_max, dt)
+            p = self.period()
+            if p is not None and dt > GAP_FACTOR * p:
+                self.t_gaps += 1
+                events.append(f"T GAP {at}: dt {dt} us ({dt / p:.1f} periods)")
+            elif p is not None and dt < EARLY_FACTOR * p:
+                events.append(f"EARLY {at}: dt {dt} us")
+        self.prev = {"seq": s["seq"], "t": t, "t_raw": s["t_us"]}
+        self.last = s
+        self.n += 1
+        return events
+
+    def summary(self) -> str:
+        if self.n < 2:
+            return f"{self.n} samples"
+        span = self.prev["t"] - self.t_first
+        rate = (self.n - 1) / span * 1e6 if span else 0.0
+        errs = ", ".join(f"{k} {v}" for k, v in sorted(self.errors.items())) or "none"
+        return (
+            f"{self.n} samples, {rate:.3f} Hz, dt {self.dt_min}..{self.dt_max} us, "
+            f"seq gaps {self.seq_gaps} ({self.seq_missing} missing), "
+            f"t gaps {self.t_gaps}, decode errors: {errs}"
+        )
+
+
+def open_tty(path: str, baud: int) -> int:
+    fd = os.open(path, os.O_RDONLY | os.O_NOCTTY)
+    tty.setraw(fd)
+    attrs = termios.tcgetattr(fd)
+    speed = getattr(termios, f"B{baud}")
+    attrs[4] = attrs[5] = speed  # ispeed, ospeed
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    termios.tcflush(fd, termios.TCIFLUSH)  # drop stale bytes
+    return fd
+
+
+def run(read, checker: Checker, seconds, record, warmup):
+    """Read until EOF or `seconds`. Frames in the first `warmup` s are discarded:
+    the ST-LINK bridge can deliver stale buffered bytes right after the port opens."""
+    buf = bytearray()
+    synced = False  # the first frame is usually cut off: we joined mid-stream
+    start = last_print = time.monotonic()
+    win_n, win_t = 0, None  # sample count and t_us at the last print, for the live rate
+    while True:
+        chunk = read()  # None: timeout, no data yet; b"": end of file
+        if chunk == b"":
+            break
+        now = time.monotonic()
+        warming = now - start < warmup
+        if chunk:
+            if record and not warming:
+                record.write(chunk)
+            buf += chunk
+        while (end := buf.find(0)) >= 0:
+            frame, buf = bytes(buf[:end]), buf[end + 1 :]
+            if not synced or warming:
+                synced = True
+                continue
+            try:
+                kind, value = decode(frame)
+            except DecodeError as e:
+                checker.error(str(e).split(":")[0].split()[0])
+                continue
+            if kind == "sample":
+                for ev in checker.add(value):
+                    print(ev, flush=True)
+            else:
+                checker.add_status(value)
+        if now - last_print >= 1.0 and checker.prev is not None:
+            last_print = now
+            t = checker.prev["t"]
+            live = ""
+            if win_t is not None and t > win_t:
+                live = f"live {(checker.n - win_n) / (t - win_t) * 1e6:.1f} Hz | "
+            win_n, win_t = checker.n, t
+            s = checker.last
+            print(
+                f"{live}{checker.summary()} | last seq {s['seq']} "
+                f"temp {s['temp'] / 256 + 25:.2f} C gyro {s['gyro']} accel {s['accel']}",
+                flush=True,
+            )
+            print(f"    {checker.fw_summary()}", flush=True)
+        if seconds and now - start >= seconds + warmup:
+            break
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--port", default="/dev/ttyACM0")
+    ap.add_argument("--baud", type=int, default=921600)
+    ap.add_argument("--seconds", type=float, help="stop after this long (after warm-up)")
+    ap.add_argument("--warmup", type=float, default=1.0, help="discard the first N s (stale data)")
+    ap.add_argument("--file", help="replay a raw recording instead of the port")
+    ap.add_argument("--record", help="save raw bytes to this file")
+    args = ap.parse_args()
+
+    checker = Checker()
+    record = open(args.record, "wb") if args.record else None
+    try:
+        if args.file:
+            with open(args.file, "rb") as f:
+                run(lambda: f.read(4096), checker, None, record, warmup=0)
+        else:
+            fd = open_tty(args.port, args.baud)
+
+            def read_port():
+                # 0.5 s timeout so a silent board can't hang the script.
+                ready, _, _ = select.select([fd], [], [], 0.5)
+                return os.read(fd, 4096) if ready else None
+
+            try:
+                run(read_port, checker, args.seconds, record, args.warmup)
+            finally:
+                os.close(fd)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if record:
+            record.close()
+    print("final: " + checker.summary())
+    print("       " + checker.fw_summary())
+    host_bad = checker.seq_gaps or checker.t_gaps or checker.errors
+    fw_bad = any(checker.fw_faults().values())
+    sys.exit(1 if (host_bad or fw_bad) else 0)
+
+
+if __name__ == "__main__":
+    main()

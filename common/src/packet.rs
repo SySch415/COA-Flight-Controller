@@ -8,21 +8,57 @@
 
 use crate::ImuSample;
 
-/// Packet type byte.
 pub const TYPE_SAMPLE: u8 = 0x01;
+pub const TYPE_STATUS: u8 = 0x02;
 
 /// Sample body: seq u32, t_us u32, temp i16, gyro 3×i16, accel 3×i16.
 const SAMPLE_BODY_LEN: usize = 22;
+/// Status body: 9 × u32, freq_fine i8.
+const STATUS_BODY_LEN: usize = 9 * 4 + 1;
+
 /// type + body + CRC.
-const SAMPLE_PAYLOAD_LEN: usize = 1 + SAMPLE_BODY_LEN + 2;
+const fn payload_len(body: usize) -> usize {
+    1 + body + 2
+}
 /// COBS adds 1 byte per 254 input bytes (min 1), plus the 0x00 delimiter.
-pub const SAMPLE_FRAME_LEN: usize = SAMPLE_PAYLOAD_LEN + 1 + 1;
+const fn frame_len(body: usize) -> usize {
+    payload_len(body) + 1 + 1
+}
+
+pub const SAMPLE_FRAME_LEN: usize = frame_len(SAMPLE_BODY_LEN);
+pub const STATUS_FRAME_LEN: usize = frame_len(STATUS_BODY_LEN);
+const MAX_PAYLOAD_LEN: usize = payload_len(STATUS_BODY_LEN);
+
+/// Sent at 1 Hz. Counters are cumulative since boot; maxima are per status period.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// µs, low 32 bits.
+    pub t_us: u32,
+    pub int1_edges: u32,
+    pub int1_timeouts: u32,
+    pub read_errors: u32,
+    pub gaps: u32,
+    pub drops: u32,
+    pub tx_errors: u32,
+    /// µs
+    pub read_us_max: u32,
+    /// µs
+    pub dt_us_max: u32,
+    /// INTERNAL_FREQ_FINE (0x4F).
+    pub freq_fine: i8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Packet {
+    Sample(ImuSample),
+    Status(Status),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecodeError {
     /// Bad COBS structure (zero code byte, run past the end).
     Cobs,
-    /// Decoded payload has the wrong length for its type.
+    /// Payload length wrong for its type.
     Length,
     /// CRC mismatch: corrupted frame.
     Crc,
@@ -105,51 +141,153 @@ fn cobs_decode(input: &[u8], out: &mut [u8]) -> Result<usize, DecodeError> {
     Ok(o)
 }
 
-/// Encode one sample as a complete frame, delimiter included. Returns frame length.
-pub fn encode_sample(s: &ImuSample, out: &mut [u8; SAMPLE_FRAME_LEN]) -> usize {
-    let mut p = [0u8; SAMPLE_PAYLOAD_LEN];
-    p[0] = TYPE_SAMPLE;
-    p[1..5].copy_from_slice(&s.seq.to_le_bytes());
-    // Low 32 bits only: wraps every 71.6 min, host unwraps.
-    p[5..9].copy_from_slice(&(s.t_us as u32).to_le_bytes());
-    p[9..11].copy_from_slice(&s.temp.to_le_bytes());
-    for i in 0..3 {
-        p[11 + 2 * i..13 + 2 * i].copy_from_slice(&s.gyro[i].to_le_bytes());
-        p[17 + 2 * i..19 + 2 * i].copy_from_slice(&s.accel[i].to_le_bytes());
-    }
-    let crc = crc16(&p[..SAMPLE_PAYLOAD_LEN - 2]);
-    p[SAMPLE_PAYLOAD_LEN - 2..].copy_from_slice(&crc.to_le_bytes());
-
-    let n = cobs_encode(&p, out);
-    out[n] = 0x00;
-    n + 1
+/// Little-endian payload writer.
+struct Writer<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
 }
 
-/// Decode one frame (delimiter removed) into a sample.
-/// `t_us` holds only the low 32 bits sent on the wire.
-pub fn decode_sample(frame: &[u8]) -> Result<ImuSample, DecodeError> {
-    let mut p = [0u8; SAMPLE_PAYLOAD_LEN];
+impl Writer<'_> {
+    fn bytes(&mut self, b: &[u8]) {
+        self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
+        self.pos += b.len();
+    }
+    fn u8(&mut self, v: u8) {
+        self.bytes(&[v]);
+    }
+    fn i8(&mut self, v: i8) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn i16(&mut self, v: i16) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+}
+
+/// Little-endian payload reader.
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl Reader<'_> {
+    /// Caller checks the length first.
+    fn take<const N: usize>(&mut self) -> [u8; N] {
+        let mut a = [0u8; N];
+        a.copy_from_slice(&self.buf[self.pos..self.pos + N]);
+        self.pos += N;
+        a
+    }
+    fn i8(&mut self) -> i8 {
+        i8::from_le_bytes(self.take())
+    }
+    fn i16(&mut self) -> i16 {
+        i16::from_le_bytes(self.take())
+    }
+    fn u32(&mut self) -> u32 {
+        u32::from_le_bytes(self.take())
+    }
+}
+
+/// CRC, COBS, delimiter. Returns frame length.
+fn finish(payload: &mut [u8], out: &mut [u8]) -> usize {
+    let n = payload.len();
+    let crc = crc16(&payload[..n - 2]);
+    payload[n - 2..].copy_from_slice(&crc.to_le_bytes());
+    let len = cobs_encode(payload, out);
+    out[len] = 0x00;
+    len + 1
+}
+
+/// Encode one sample as a complete frame, delimiter included. Returns frame length.
+pub fn encode_sample(s: &ImuSample, out: &mut [u8; SAMPLE_FRAME_LEN]) -> usize {
+    let mut p = [0u8; payload_len(SAMPLE_BODY_LEN)];
+    let mut w = Writer {
+        buf: &mut p,
+        pos: 0,
+    };
+    w.u8(TYPE_SAMPLE);
+    w.u32(s.seq);
+    w.u32(s.t_us as u32); // low 32 bits: wraps every 71.6 min, host unwraps
+    w.i16(s.temp);
+    for v in s.gyro {
+        w.i16(v);
+    }
+    for v in s.accel {
+        w.i16(v);
+    }
+    finish(&mut p, out)
+}
+
+/// Returns frame length, delimiter included.
+pub fn encode_status(s: &Status, out: &mut [u8; STATUS_FRAME_LEN]) -> usize {
+    let mut p = [0u8; payload_len(STATUS_BODY_LEN)];
+    let mut w = Writer {
+        buf: &mut p,
+        pos: 0,
+    };
+    w.u8(TYPE_STATUS);
+    w.u32(s.t_us);
+    w.u32(s.int1_edges);
+    w.u32(s.int1_timeouts);
+    w.u32(s.read_errors);
+    w.u32(s.gaps);
+    w.u32(s.drops);
+    w.u32(s.tx_errors);
+    w.u32(s.read_us_max);
+    w.u32(s.dt_us_max);
+    w.i8(s.freq_fine);
+    finish(&mut p, out)
+}
+
+/// `frame` excludes the delimiter. Sample `t_us` is the low 32 bits only.
+pub fn decode(frame: &[u8]) -> Result<Packet, DecodeError> {
+    let mut p = [0u8; MAX_PAYLOAD_LEN];
     let n = cobs_decode(frame, &mut p)?;
-    if n != SAMPLE_PAYLOAD_LEN {
-        return Err(DecodeError::Length);
+    if n < 3 {
+        return Err(DecodeError::Length); // no room for type + CRC
     }
     let crc = u16::from_le_bytes([p[n - 2], p[n - 1]]);
     if crc16(&p[..n - 2]) != crc {
         return Err(DecodeError::Crc);
     }
-    if p[0] != TYPE_SAMPLE {
-        return Err(DecodeError::UnknownType(p[0]));
-    }
 
-    let u32_at = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
-    let i16_at = |i: usize| i16::from_le_bytes([p[i], p[i + 1]]);
-    Ok(ImuSample {
-        seq: u32_at(1),
-        t_us: u32_at(5) as u64,
-        temp: i16_at(9),
-        gyro: [i16_at(11), i16_at(13), i16_at(15)],
-        accel: [i16_at(17), i16_at(19), i16_at(21)],
-    })
+    let mut r = Reader {
+        buf: &p[1..n - 2],
+        pos: 0,
+    };
+    match p[0] {
+        TYPE_SAMPLE if n == payload_len(SAMPLE_BODY_LEN) => {
+            let seq = r.u32();
+            let t_us = r.u32() as u64;
+            let temp = r.i16();
+            let gyro = [r.i16(), r.i16(), r.i16()];
+            let accel = [r.i16(), r.i16(), r.i16()];
+            Ok(Packet::Sample(ImuSample {
+                seq,
+                t_us,
+                temp,
+                gyro,
+                accel,
+            }))
+        }
+        TYPE_STATUS if n == payload_len(STATUS_BODY_LEN) => Ok(Packet::Status(Status {
+            t_us: r.u32(),
+            int1_edges: r.u32(),
+            int1_timeouts: r.u32(),
+            read_errors: r.u32(),
+            gaps: r.u32(),
+            drops: r.u32(),
+            tx_errors: r.u32(),
+            read_us_max: r.u32(),
+            dt_us_max: r.u32(),
+            freq_fine: r.i8(),
+        })),
+        TYPE_SAMPLE | TYPE_STATUS => Err(DecodeError::Length),
+        t => Err(DecodeError::UnknownType(t)),
+    }
 }
 
 #[cfg(test)]
@@ -166,11 +304,35 @@ mod tests {
         }
     }
 
-    /// Frame body without the trailing delimiter.
+    fn status() -> Status {
+        Status {
+            t_us: 36_282_058,
+            int1_edges: 34_296,
+            int1_timeouts: 1535,
+            read_errors: 0,
+            gaps: 3,
+            drops: 0,
+            tx_errors: 0,
+            read_us_max: 83,
+            dt_us_max: 1059,
+            freq_fine: -12,
+        }
+    }
+
     fn encode(s: &ImuSample) -> ([u8; SAMPLE_FRAME_LEN], usize) {
         let mut f = [0u8; SAMPLE_FRAME_LEN];
         let n = encode_sample(s, &mut f);
         (f, n)
+    }
+
+    /// Frame with a valid CRC around arbitrary type + body.
+    fn raw_frame(type_and_body: &[u8]) -> ([u8; 64], usize) {
+        let mut p = [0u8; 48];
+        let n = type_and_body.len() + 2;
+        p[..n - 2].copy_from_slice(type_and_body);
+        let mut f = [0u8; 64];
+        let len = finish(&mut p[..n], &mut f);
+        (f, len)
     }
 
     #[test]
@@ -204,7 +366,34 @@ mod tests {
     fn sample_roundtrip() {
         let (f, n) = encode(&sample());
         assert_eq!(n, SAMPLE_FRAME_LEN);
-        assert_eq!(decode_sample(&f[..n - 1]), Ok(sample()));
+        assert_eq!(decode(&f[..n - 1]), Ok(Packet::Sample(sample())));
+    }
+
+    #[test]
+    fn sample_matches_hardware_frame() {
+        // Captured from hardware.
+        let hw = [
+            0x04, 0x01, 0xf8, 0x85, 0x01, 0x08, 0xca, 0xa2, 0x29, 0x02, 0x2d, 0xfe, 0x02, 0x06,
+            0xfc, 0xff, 0xfa, 0xff, 0x13, 0x07, 0xd5, 0xff, 0xf0, 0x07, 0x73, 0x60,
+        ];
+        let s = ImuSample {
+            seq: 0x85F8,
+            t_us: 0x0229_A2CA,
+            temp: -467,
+            gyro: [2, -4, -6],
+            accel: [19, -43, 2032],
+        };
+        let (f, n) = encode(&s);
+        assert_eq!(&f[..n - 1], &hw);
+    }
+
+    #[test]
+    fn status_roundtrip() {
+        let mut f = [0u8; STATUS_FRAME_LEN];
+        let n = encode_status(&status(), &mut f);
+        assert_eq!(n, STATUS_FRAME_LEN);
+        assert!(!f[..n - 1].contains(&0));
+        assert_eq!(decode(&f[..n - 1]), Ok(Packet::Status(status())));
     }
 
     #[test]
@@ -214,7 +403,7 @@ mod tests {
         let (f, n) = encode(&s);
         assert!(!f[..n - 1].contains(&0));
         assert_eq!(f[n - 1], 0);
-        assert_eq!(decode_sample(&f[..n - 1]), Ok(s));
+        assert_eq!(decode(&f[..n - 1]), Ok(Packet::Sample(s)));
     }
 
     #[test]
@@ -224,19 +413,35 @@ mod tests {
             ..sample()
         };
         let (f, n) = encode(&s);
-        assert_eq!(decode_sample(&f[..n - 1]).unwrap().t_us, 7);
+        let Ok(Packet::Sample(d)) = decode(&f[..n - 1]) else {
+            panic!("not a sample");
+        };
+        assert_eq!(d.t_us, 7);
     }
 
     #[test]
     fn corrupted_byte_is_rejected() {
         let (mut f, n) = encode(&sample());
         f[10] ^= 0x01; // stays nonzero for this sample, so COBS still parses
-        assert_eq!(decode_sample(&f[..n - 1]), Err(DecodeError::Crc));
+        assert_eq!(decode(&f[..n - 1]), Err(DecodeError::Crc));
     }
 
     #[test]
     fn truncated_frame_is_rejected() {
         let (f, n) = encode(&sample());
-        assert!(decode_sample(&f[..n - 3]).is_err());
+        assert!(decode(&f[..n - 3]).is_err());
+    }
+
+    #[test]
+    fn unknown_type_is_reported() {
+        let (f, n) = raw_frame(&[0x7F, 1, 2, 3]);
+        assert_eq!(decode(&f[..n - 1]), Err(DecodeError::UnknownType(0x7F)));
+    }
+
+    #[test]
+    fn wrong_length_for_type_is_rejected() {
+        // Valid CRC, but a sample type with a 3-byte body.
+        let (f, n) = raw_frame(&[TYPE_SAMPLE, 1, 2, 3]);
+        assert_eq!(decode(&f[..n - 1]), Err(DecodeError::Length));
     }
 }

@@ -1,20 +1,18 @@
 //! LSM6DSV320X access.
 
-use core::cell::Cell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use common::ImuSample;
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::gpio::Output;
 use embassy_stm32::mode::Async;
-use embassy_sync::blocking_mutex::Mutex;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::{Delay, Duration, Instant, with_timeout};
 use embedded_hal_async::spi::SpiDevice;
 use lsm::prelude::*;
 use lsm6dsv320x_rs::asynchronous as lsm;
 
 use crate::board::ImuSpi;
+use crate::stream;
 
 /// Max time for one read (normally ~75 µs).
 const READ_TIMEOUT: Duration = Duration::from_millis(5);
@@ -132,16 +130,6 @@ const BURST_LEN: usize = 15;
 pub static READ_ERRORS: AtomicU32 = AtomicU32::new(0);
 /// Longest burst read since main last cleared it, µs.
 pub static READ_US_MAX: AtomicU32 = AtomicU32::new(0);
-/// Most recent sample. Temporary: replaced by a Channel in the next step.
-pub static LATEST: Mutex<CriticalSectionRawMutex, Cell<ImuSample>> =
-    Mutex::new(Cell::new(ImuSample {
-        seq: 0,
-        t_us: 0,
-        temp: 0,
-        gyro: [0; 3],
-        accel: [0; 3],
-    }));
-
 /// One 14-byte burst from 0x20: temperature, gyro XYZ, accel XYZ.
 /// Returns (temp, gyro, accel) in raw counts.
 async fn read_burst(spi: &mut ImuSpi) -> Result<(i16, [i16; 3], [i16; 3]), ImuError> {
@@ -225,7 +213,10 @@ pub async fn imu_task(
                     gyro,
                     accel,
                 };
-                LATEST.lock(|s| s.set(sample));
+                // Full channel: drop and count, never wait on the low-priority side.
+                if stream::SAMPLES.try_send(sample).is_err() {
+                    stream::DROPS.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Err(_) => {
                 READ_ERRORS.fetch_add(1, Ordering::Relaxed);

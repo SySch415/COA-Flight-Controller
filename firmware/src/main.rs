@@ -34,9 +34,6 @@ async fn main(_spawner: Spawner) {
     let mut cp = cortex_m::Peripherals::take().unwrap();
     // I-cache only. D-cache stays off until DMA buffers are cache-safe.
     cp.SCB.enable_icache();
-    // Cycle counter, for the SYSCLK check.
-    cp.DCB.enable_trace();
-    cp.DWT.enable_cycle_counter();
 
     let clocks = embassy_stm32::rcc::clocks(&p.RCC);
     info!("clocks: {}", clocks);

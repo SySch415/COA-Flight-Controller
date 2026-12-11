@@ -28,6 +28,7 @@ embassy-time = { version = "0.5.2", features = [
     "tick-hz-1_000_000",         # 1 µs tick; default 32.768 kHz is too coarse for M1
 ] }
 embassy-sync = { version = "0.9.0", features = ["defmt"] }
+embassy-futures = "0.1.2"
 
 # SPI device = bus + chip-select pin, as the embedded-hal SpiDevice trait.
 embedded-hal-bus = { version = "0.3.0", features = ["async"] }

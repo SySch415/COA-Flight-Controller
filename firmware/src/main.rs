@@ -3,6 +3,7 @@
 
 mod board;
 mod imu;
+mod load;
 mod stream;
 
 use defmt::{error, info, unwrap};
@@ -62,6 +63,7 @@ async fn main(spawner: Spawner) {
     // Consumer first, so the channel is drained from the first sample.
     // Thread mode, same executor as main.
     spawner.spawn(unwrap!(stream::stream_task(board.stream_tx, freq_fine)));
+    spawner.spawn(unwrap!(load::load_task()));
 
     // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);

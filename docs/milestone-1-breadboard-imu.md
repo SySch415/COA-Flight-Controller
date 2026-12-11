@@ -11,26 +11,26 @@ There is no control, servos, baro, or flash logging yet. This milestone builds t
 
 ## Hardware
 
-| Item | Part | Approx. cost | Notes |
-|---|---|---|---|
-| MCU dev board | ST NUCLEO-F722ZE | ~$20 | Onboard ST-LINK; same core as the F722RET6 |
-| IMU breakout | ST STEVAL-MKI251A (×2) | ~$16 each | LSM6DSV320X on a DIL24 adapter; decoupling caps included; all pins exposed. Buy a spare. |
-| Logic analyzer | (have) | — | |
+| Item           | Part                   | Approx. cost | Notes                                                                                    |
+| -------------- | ---------------------- | ------------ | ---------------------------------------------------------------------------------------- |
+| MCU dev board  | ST NUCLEO-F722ZE       | ~$20         | Onboard ST-LINK; same core as the F722RET6                                               |
+| IMU breakout   | ST STEVAL-MKI251A (×2) | ~$16 each    | LSM6DSV320X on a DIL24 adapter; decoupling caps included; all pins exposed. Buy a spare. |
+| Logic analyzer | (have)                 | —            |                                                                                          |
 
 ## Logic analyzer setup
 
-| Channel | Signal | Used for |
-|---|---|---|
-| CH0 | IMU INT1 | Sample rate, latency reference |
-| CH1 | GPIO: read start | Jitter |
-| CH2 | GPIO: read end | Latency, ISR duration |
-| CH3 | SPI SCK | Bus decode |
-| CH4 | SPI MOSI | Bus decode |
-| CH5 | SPI MISO | Bus decode |
-| CH6 | SPI CS | Bus decode, transaction framing |
+| Channel | Signal           | Used for                        |
+| ------- | ---------------- | ------------------------------- |
+| CH0     | IMU INT1         | Sample rate, latency reference  |
+| CH1     | GPIO: read start | Jitter                          |
+| CH2     | GPIO: read end   | Latency, ISR duration           |
+| CH3     | SPI SCK          | Bus decode                      |
+| CH4     | SPI MOSI         | Bus decode                      |
+| CH5     | SPI MISO         | Bus decode                      |
+| CH6     | SPI CS           | Bus decode, transaction framing |
 
 - Timing measurements (criteria 1, 3, 4): use ≥ 24 MS/s. Wake latency is ~2 µs; at ≤ 1 MS/s INT1 and the read markers land in the same sample and look simultaneous.
-- SPI decode: sample at ≥ 4× the SPI clock. Cheap 24 MS/s analyzers decode reliably up to ~6 MHz SPI, so decode at a lower SPI clock if needed and measure timing at the full clock.
+- SPI decode: sample at 4× the SPI clock. Cheap 24 MS/s analyzers decode reliably up to ~6 MHz SPI, so decode at a lower SPI clock if needed and measure timing at the full clock.
 - Long runs: use short analyzer captures (10–60 s) for timing. Use firmware sequence numbers for the 10-minute dropped-sample test (criterion 2).
 
 ## Software stack
@@ -54,10 +54,10 @@ Rule: anything that does not touch hardware goes in `common/` and gets unit test
 
 ## Task layout
 
-| Priority | Executor | Work |
-|---|---|---|
-| Highest | Interrupt executor | IMU INT1 → SPI read → timestamp → push to channel. Toggle GPIOs at read start and end. |
-| Lowest | Main executor | Pull samples from the channel → stream to PC. Also runs a **dummy CPU-load task** to stress the scheduler. |
+| Priority | Executor           | Work                                                                                                       |
+| -------- | ------------------ | ---------------------------------------------------------------------------------------------------------- |
+| Highest  | Interrupt executor | IMU INT1 → SPI read → timestamp → push to channel. Toggle GPIOs at read start and end.                     |
+| Lowest   | Main executor      | Pull samples from the channel → stream to PC. Also runs a **dummy CPU-load task** to stress the scheduler. |
 
 ## IMU configuration
 
@@ -70,16 +70,16 @@ Rule: anything that does not touch hardware goes in `common/` and gets unit test
 
 ## Success criteria
 
-| # | Criterion | Pass condition |
-|---|---|---|
-| 1 | Sample rate | Within ±0.2% of 960 × (1 + 0.0013 × FREQ_FINE), averaged over ≥ 1000 periods on the logic analyzer; FREQ_FINE read and logged at boot |
-| 2 | No dropped samples | Zero sequence-number gaps and zero timestamp gaps > 1.5 periods over a 10-minute run (a missed INT1 edge never increments `seq`) |
-| 3 | Jitter | Read-start GPIO period jitter < 20 µs peak-to-peak with the dummy load running |
-| 4 | Latency | INT1 edge → sample in RAM < 200 µs |
-| 5 | Load isolation | Criteria 2–4 still pass with the low-priority task at ~100% CPU |
-| 6 | Timestamps | Every sample carries an MCU timestamp (µs) and a sequence number |
-| 7 | Static characterization | 60 s stationary capture → report gyro bias and noise per axis, compared against requirement M-2 (< 0.05 dps after calibration) |
-| 8 | Host tooling | Script parses the stream and plots raw gyro/accel plus a timing histogram |
+| #   | Criterion               | Pass condition                                                                                                                        |
+| --- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Sample rate             | Within ±0.2% of 960 × (1 + 0.0013 × FREQ_FINE), averaged over ≥ 1000 periods on the logic analyzer; FREQ_FINE read and logged at boot |
+| 2   | No dropped samples      | Zero sequence-number gaps and zero timestamp gaps > 1.5 periods over a 10-minute run (a missed INT1 edge never increments `seq`)      |
+| 3   | Jitter                  | Read-start GPIO period jitter < 20 µs peak-to-peak with the dummy load running                                                        |
+| 4   | Latency                 | INT1 edge → sample in RAM < 200 µs                                                                                                    |
+| 5   | Load isolation          | Criteria 2–4 still pass with the low-priority task at ~100% CPU                                                                       |
+| 6   | Timestamps              | Every sample carries an MCU timestamp (µs) and a sequence number                                                                      |
+| 7   | Static characterization | 60 s stationary capture → report gyro bias and noise per axis, compared against requirement M-2 (< 0.05 dps after calibration)        |
+| 8   | Host tooling            | Script parses the stream and plots raw gyro/accel plus a timing histogram                                                             |
 
 ## Out of scope (later milestones)
 
@@ -97,7 +97,7 @@ Rule: anything that does not touch hardware goes in `common/` and gets unit test
 ## Deliverables
 
 - [ ] Repo with `firmware/`, `common/`, `tools/`
-- [ ] Logic analyzer captures for criteria 1, 3, 4, 5
+- [x] Logic analyzer captures for criteria 1, 3, 4, 5
 - [x] 10-minute run log showing zero gaps
 - [ ] Static characterization results (bias and noise table)
 - [ ] Short notes file: what worked, what broke, measured numbers

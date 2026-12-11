@@ -1,26 +1,43 @@
 //! LSM6DSV320X access.
 
 use embassy_time::{Delay, Duration, with_timeout};
+use lsm::prelude::*;
 use lsm6dsv320x_rs::asynchronous as lsm;
 
 use crate::board::ImuSpi;
 
-/// Upper bound for one register read. A 2-byte transfer at 1.69 MHz takes
-/// ~10 µs; if DMA or the bus hangs we fail instead of waiting forever.
+/// Max time for one read (normally ~10 µs).
 const READ_TIMEOUT: Duration = Duration::from_millis(5);
+
+/// Max time for the whole configuration sequence.
+const CONFIG_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, defmt::Format)]
 pub enum ImuError {
-    /// SPI transfer reported an error.
+    /// SPI error.
     Bus,
-    /// SPI transfer did not complete within READ_TIMEOUT.
+    /// Transfer took too long.
     Timeout,
-    /// Something answered, but it is not an LSM6DSV320X.
-    /// 0xFF usually means MISO is floating (pulled up); 0x00 means MISO stuck low.
+    /// Wrong WHO_AM_I. 0xFF: MISO floating. 0x00: MISO stuck low.
     WrongId(u8),
+    /// Software reset never completed.
+    ResetStuck,
+    /// Other driver error.
+    Driver,
 }
 
-/// Read WHO_AM_I (register 0x0F) and check it against the expected 0x73.
+/// Lets `?` convert driver errors into ImuError.
+impl<E> From<lsm::Error<E>> for ImuError {
+    fn from(e: lsm::Error<E>) -> Self {
+        match e {
+            lsm::Error::Bus(_) => ImuError::Bus,
+            lsm::Error::HwNoResponse => ImuError::ResetStuck,
+            _ => ImuError::Driver,
+        }
+    }
+}
+
+/// Check WHO_AM_I (0x0F) reads 0x73.
 pub async fn check_whoami(spi: &mut ImuSpi) -> Result<(), ImuError> {
     let mut sensor = lsm::Lsm6dsv320x::new_spi(spi, Delay);
 
@@ -35,4 +52,66 @@ pub async fn check_whoami(spi: &mut ImuSpi) -> Result<(), ImuError> {
     } else {
         Err(ImuError::WrongId(id))
     }
+}
+
+/// M1 config: ±2000 dps, ±16 g, 960 Hz, gyro data-ready pulsed on INT1.
+pub async fn configure(spi: &mut ImuSpi) -> Result<(), ImuError> {
+    check_whoami(spi).await?;
+
+    let mut sensor = lsm::Lsm6dsv320x::new_spi(spi, Delay);
+
+    // One future, so a single timeout covers every step.
+    let sequence = async {
+        // Reset to defaults (sensors off).
+        sensor.sw_reset().await?;
+
+        // SPI only: disable I2C/I3C.
+        sensor.ui_i2c_i3c_mode_set(UiI2cI3cMode::Disable).await?;
+
+        // Multi-byte reads step through registers.
+        sensor.auto_increment_set(1).await?;
+        // Don't update output registers mid-read.
+        sensor.block_data_update_set(1).await?;
+
+        sensor.gy_full_scale_set(GyFullScale::_2000dps).await?;
+        sensor.xl_full_scale_set(XlFullScale::_16g).await?;
+
+        // Pulsed, not latched: a missed sample can't leave INT1 stuck high.
+        sensor.data_ready_mode_set(DataReadyMode::Pulsed).await?;
+        // Gyro data-ready only: one edge per sample.
+        let route = PinInt1Route {
+            drdy_g: 1,
+            ..Default::default()
+        };
+        sensor.pin_int1_route_set(&route).await?;
+
+        // Enable sensors last.
+        sensor
+            .xl_setup(DataRate::_960hz, XlMode::HighPerformance)
+            .await?;
+        sensor
+            .gy_setup(DataRate::_960hz, GyMode::HighPerformance)
+            .await?;
+
+        Ok::<(), ImuError>(())
+    };
+
+    with_timeout(CONFIG_TIMEOUT, sequence)
+        .await
+        .map_err(|_| ImuError::Timeout)?
+}
+
+/// Raw gyro and accel counts (X, Y, Z).
+pub async fn read_raw(spi: &mut ImuSpi) -> Result<([i16; 3], [i16; 3]), ImuError> {
+    let mut sensor = lsm::Lsm6dsv320x::new_spi(spi, Delay);
+
+    let read = async {
+        let gyro = sensor.angular_rate_raw_get().await?;
+        let accel = sensor.acceleration_raw_get().await?;
+        Ok::<_, ImuError>((gyro, accel))
+    };
+
+    with_timeout(READ_TIMEOUT, read)
+        .await
+        .map_err(|_| ImuError::Timeout)?
 }

@@ -6,7 +6,7 @@ use common::ImuSample;
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::gpio::Output;
 use embassy_stm32::mode::Async;
-use embassy_time::{Delay, Duration, Instant, with_timeout};
+use embassy_time::{Delay, Duration, Instant, Timer, with_timeout};
 use embedded_hal_async::spi::SpiDevice;
 use lsm::prelude::*;
 use lsm6dsv320x_rs::asynchronous as lsm;
@@ -22,6 +22,9 @@ const CONFIG_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Max wait for INT1: ~5 sample periods at 960 Hz.
 const INT1_TIMEOUT: Duration = Duration::from_millis(5);
+
+/// DEBUG: INT1 -> read start. Reads too close to data-ready corrupt accel z.
+const READ_DELAY: Duration = Duration::from_micros(50);
 
 /// INT1 rising edges seen. Written by imu_task, read by lower priorities.
 pub static INT1_EDGES: AtomicU32 = AtomicU32::new(0);
@@ -95,10 +98,9 @@ pub async fn configure(spi: &mut ImuSpi) -> Result<i8, ImuError> {
 
         // Pulsed, not latched: a missed sample can't leave INT1 stuck high.
         sensor.data_ready_mode_set(DataReadyMode::Pulsed).await?;
-        // Accel data-ready only: one edge per sample. Reading on gyro data-ready
-        // collides with the later accel register update (1-bit-shifted accel z).
+        // Gyro data-ready only: one edge per sample.
         let route = PinInt1Route {
-            drdy_xl: 1,
+            drdy_g: 1,
             ..Default::default()
         };
         sensor.pin_int1_route_set(&route).await?;
@@ -181,6 +183,8 @@ pub async fn imu_task(
             INT1_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+
+        Timer::after(READ_DELAY).await;
 
         t_start.set_high();
         let t_wake = Instant::now();

@@ -20,9 +20,27 @@ import time
 import tty
 
 TYPE_SAMPLE = 0x01
+TYPE_STATUS = 0x02
 # type, seq, t_us (low 32 bits), temp, gyro xyz, accel xyz, crc
 SAMPLE = struct.Struct("<BIIh3h3hH")
+# type, 9 × u32, freq_fine i8, crc
+STATUS = struct.Struct("<B9IbH")
+STATUS_FIELDS = (
+    "t_us",
+    "int1_edges",
+    "int1_timeouts",
+    "read_errors",
+    "gaps",
+    "drops",
+    "tx_errors",
+    "read_us_max",
+    "dt_us_max",
+    "freq_fine",
+)
+# Any increase during a run fails it.
+FAULT_COUNTERS = ("int1_timeouts", "read_errors", "gaps", "drops", "tx_errors")
 GAP_FACTOR = 1.5  # dt above this many periods = missed sample(s)
+EARLY_FACTOR = 0.95
 
 
 class DecodeError(Exception):
@@ -59,17 +77,43 @@ def cobs_decode(data: bytes) -> bytes:
     return bytes(out)
 
 
-def decode_sample(frame: bytes) -> dict:
-    """Frame without delimiter -> sample dict. Raises DecodeError."""
+def decode(frame: bytes) -> tuple:
+    """Frame without delimiter -> ("sample" | "status", dict)."""
     payload = cobs_decode(frame)
-    if len(payload) != SAMPLE.size:
+    if len(payload) < 3:
         raise DecodeError(f"length {len(payload)}")
     if crc16(payload[:-2]) != int.from_bytes(payload[-2:], "little"):
         raise DecodeError("crc")
-    typ, seq, t_us, temp, gx, gy, gz, ax, ay, az, _ = SAMPLE.unpack(payload)
-    if typ != TYPE_SAMPLE:
-        raise DecodeError(f"type 0x{typ:02x}")
-    return {"seq": seq, "t_us": t_us, "temp": temp, "gyro": (gx, gy, gz), "accel": (ax, ay, az)}
+    typ = payload[0]
+    if typ == TYPE_SAMPLE:
+        if len(payload) != SAMPLE.size:
+            raise DecodeError(f"length {len(payload)}")
+        _, seq, t_us, temp, gx, gy, gz, ax, ay, az, _ = SAMPLE.unpack(payload)
+        return "sample", {
+            "seq": seq,
+            "t_us": t_us,
+            "temp": temp,
+            "gyro": (gx, gy, gz),
+            "accel": (ax, ay, az),
+        }
+    if typ == TYPE_STATUS:
+        if len(payload) != STATUS.size:
+            raise DecodeError(f"length {len(payload)}")
+        values = STATUS.unpack(payload)[1:-1]
+        return "status", dict(zip(STATUS_FIELDS, values))
+    raise DecodeError(f"type 0x{typ:02x}")
+
+
+def decode_sample(frame: bytes) -> dict:
+    kind, value = decode(frame)
+    if kind != "sample":
+        raise DecodeError(f"type {kind}")
+    return value
+
+
+def odr_hz(freq_fine: int) -> float:
+    """Same as common::odr_hz."""
+    return 960.0 * (1.0 + 0.0013 * freq_fine)
 
 
 class Checker:
@@ -88,6 +132,28 @@ class Checker:
         self.t_wrap = 0  # added to the 32-bit t_us after each wrap
         self.periods = []  # first dts, to estimate the period
         self.last = None  # last decoded sample, for the live line
+        self.status_first = None
+        self.status_last = None
+
+    def add_status(self, st: dict):
+        if self.status_first is None:
+            self.status_first = st
+        self.status_last = st
+
+    def fw_faults(self) -> dict:
+        if self.status_first is None:
+            return {}
+        return {k: self.status_last[k] - self.status_first[k] for k in FAULT_COUNTERS}
+
+    def fw_summary(self) -> str:
+        st = self.status_last
+        if st is None:
+            return "fw: no status yet"
+        faults = ", ".join(f"{k} +{v}" for k, v in self.fw_faults().items())
+        return (
+            f"fw: {faults}, max read {st['read_us_max']} us, max dt {st['dt_us_max']} us, "
+            f"expected ODR {odr_hz(st['freq_fine']):.3f} Hz (FREQ_FINE {st['freq_fine']})"
+        )
 
     def error(self, kind: str):
         self.errors[kind] = self.errors.get(kind, 0) + 1
@@ -98,17 +164,21 @@ class Checker:
         s = sorted(self.periods)
         return s[len(s) // 2]  # median of the first dts
 
-    def add(self, s: dict):
+    def add(self, s: dict) -> list:
+        """Returns event lines for gaps and early samples."""
+        events = []
         if self.prev is not None and s["t_us"] < self.prev["t_raw"]:
             self.t_wrap += 1 << 32
         t = s["t_us"] + self.t_wrap
         if self.prev is None:
             self.t_first = t
         else:
+            at = f"seq {s['seq']} t_us {s['t_us']} (+{(t - self.t_first) / 1e6:.3f} s)"
             dseq = (s["seq"] - self.prev["seq"]) & 0xFFFFFFFF
             if dseq != 1:
                 self.seq_gaps += 1
                 self.seq_missing += (dseq - 1) & 0xFFFFFFFF
+                events.append(f"SEQ GAP {at}: prev seq {self.prev['seq']}")
             dt = t - self.prev["t"]
             if len(self.periods) < 200:
                 self.periods.append(dt)
@@ -117,9 +187,13 @@ class Checker:
             p = self.period()
             if p is not None and dt > GAP_FACTOR * p:
                 self.t_gaps += 1
+                events.append(f"T GAP {at}: dt {dt} us ({dt / p:.1f} periods)")
+            elif p is not None and dt < EARLY_FACTOR * p:
+                events.append(f"EARLY {at}: dt {dt} us")
         self.prev = {"seq": s["seq"], "t": t, "t_raw": s["t_us"]}
         self.last = s
         self.n += 1
+        return events
 
     def summary(self) -> str:
         if self.n < 2:
@@ -168,9 +242,15 @@ def run(read, checker: Checker, seconds, record, warmup):
                 synced = True
                 continue
             try:
-                checker.add(decode_sample(frame))
+                kind, value = decode(frame)
             except DecodeError as e:
                 checker.error(str(e).split(":")[0].split()[0])
+                continue
+            if kind == "sample":
+                for ev in checker.add(value):
+                    print(ev, flush=True)
+            else:
+                checker.add_status(value)
         if now - last_print >= 1.0 and checker.prev is not None:
             last_print = now
             t = checker.prev["t"]
@@ -184,6 +264,7 @@ def run(read, checker: Checker, seconds, record, warmup):
                 f"temp {s['temp'] / 256 + 25:.2f} C gyro {s['gyro']} accel {s['accel']}",
                 flush=True,
             )
+            print(f"    {checker.fw_summary()}", flush=True)
         if seconds and now - start >= seconds + warmup:
             break
 
@@ -222,8 +303,10 @@ def main():
         if record:
             record.close()
     print("final: " + checker.summary())
-    # Nonzero exit if anything was lost or corrupted: usable as a pass/fail check.
-    sys.exit(1 if (checker.seq_gaps or checker.t_gaps or checker.errors) else 0)
+    print("       " + checker.fw_summary())
+    host_bad = checker.seq_gaps or checker.t_gaps or checker.errors
+    fw_bad = any(checker.fw_faults().values())
+    sys.exit(1 if (host_bad or fw_bad) else 0)
 
 
 if __name__ == "__main__":

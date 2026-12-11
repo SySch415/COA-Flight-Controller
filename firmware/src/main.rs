@@ -5,8 +5,6 @@ mod board;
 mod imu;
 mod stream;
 
-use core::sync::atomic::Ordering;
-
 use defmt::{error, info, unwrap};
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::interrupt;
@@ -63,7 +61,7 @@ async fn main(spawner: Spawner) {
 
     // Consumer first, so the channel is drained from the first sample.
     // Thread mode, same executor as main.
-    spawner.spawn(unwrap!(stream::stream_task(board.stream_tx)));
+    spawner.spawn(unwrap!(stream::stream_task(board.stream_tx, freq_fine)));
 
     // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);
@@ -77,26 +75,8 @@ async fn main(spawner: Spawner) {
         period_us,
     )));
 
-    let mut last_edges = imu::INT1_EDGES.load(Ordering::Relaxed);
-
     loop {
         Timer::after_millis(500).await;
         board.led_status.toggle();
-
-        let edges = imu::INT1_EDGES.load(Ordering::Relaxed);
-        let int1_hz = edges.wrapping_sub(last_edges) * 2;
-        last_edges = edges;
-
-        info!(
-            "INT1 {} Hz, timeouts {}, read errors {}, gaps {}, max read {} us, max dt {} us, drops {}, tx errors {}",
-            int1_hz,
-            imu::INT1_TIMEOUTS.load(Ordering::Relaxed),
-            imu::READ_ERRORS.load(Ordering::Relaxed),
-            imu::GAPS.load(Ordering::Relaxed),
-            imu::READ_US_MAX.swap(0, Ordering::Relaxed),
-            imu::DT_US_MAX.swap(0, Ordering::Relaxed),
-            stream::DROPS.load(Ordering::Relaxed),
-            stream::TX_ERRORS.load(Ordering::Relaxed),
-        );
     }
 }

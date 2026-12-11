@@ -163,15 +163,24 @@ async fn read_burst(spi: &mut ImuSpi) -> Result<(i16, [i16; 3], [i16; 3]), ImuEr
     ))
 }
 
+/// Gaps between samples longer than 1.5 periods (missed INT1 edges).
+pub static GAPS: AtomicU32 = AtomicU32::new(0);
+/// Longest time between two wakes since main last cleared it, µs.
+pub static DT_US_MAX: AtomicU32 = AtomicU32::new(0);
+
 /// High-priority IMU loop: one burst read per INT1 data-ready pulse.
+/// `period_us`: expected sample period, from `common::period_us(freq_fine)`.
 #[embassy_executor::task]
 pub async fn imu_task(
     mut spi: ImuSpi,
     mut int1: ExtiInput<'static, Async>,
     mut t_start: Output<'static>,
     mut t_end: Output<'static>,
+    period_us: u32,
 ) {
     let mut seq: u32 = 0;
+    // None until the first sample: no previous wake to compare against.
+    let mut prev_wake: Option<Instant> = None;
 
     loop {
         if with_timeout(INT1_TIMEOUT, int1.wait_for_rising_edge())
@@ -192,6 +201,17 @@ pub async fn imu_task(
 
         INT1_EDGES.fetch_add(1, Ordering::Relaxed);
         READ_US_MAX.fetch_max(read_us, Ordering::Relaxed);
+
+        // Gap check on wake times. Catches edges the task never saw,
+        // which seq cannot. After an INT1 timeout this counts one gap.
+        if let Some(prev) = prev_wake {
+            let dt_us = (t_wake - prev).as_micros() as u32;
+            DT_US_MAX.fetch_max(dt_us, Ordering::Relaxed);
+            if common::is_gap(dt_us, period_us) {
+                GAPS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        prev_wake = Some(t_wake);
 
         // seq counts edges, so a failed read leaves a gap.
         seq = seq.wrapping_add(1);

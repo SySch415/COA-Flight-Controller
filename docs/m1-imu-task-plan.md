@@ -56,3 +56,12 @@ Pieces 3–5 (burst read in task, polled loop removed), 2026-12-10:
 - INT1 → read end ≈ 87 µs, inside the 200 µs budget (criterion 4).
 - 0 timeouts, 0 read errors.
 - **ODR is 946 Hz, not 960.** seq/t over 256 s ≈ 946–947 Hz; analyzer agrees. FREQ_FINE (0x4F) = −12 → expected 945.0 Hz: the IMU's internal oscillator, not a firmware or MCU clock fault. Criterion 1 reworded to the FREQ_FINE-corrected rate. Drop detection and GNC must use 1/ODR_expected or measured Δt, never 1/960.
+
+Gap detection + logging jitter, 2026-12-10:
+- Gap detection in `imu_task` (Δt > 1.5 × period from FREQ_FINE). 220 s steady state: 0 gaps. INT1 pull: one long gap (7.6 s) plus extra gaps from contact bounce on reconnect.
+- `max dt` / `max read` spikes (+30–50 µs) every 3.5 s. Cause: defmt-rtt holds a critical section (all interrupts masked) per log frame; the 500.087 ms log loop re-aligns with an INT1 edge every 7 windows.
+- Confirmed on the analyzer (12 MS/s, 10.17 s, 9610 samples; PB0 marked the two `info!` calls, analyzed with `tools/vcd_timing.py`):
+  - Logs off: CH1 period 1.058 ms, jitter < 1 µs.
+  - Logs on: marker 82–84 µs (two ~40 µs frames). CH1 period 1032.75–1083.25 µs → **50.5 µs p-p, fails criterion 3**. All 3 outliers (wake latency 27.7 µs; reads 112 and 133 µs) are 3.50 s apart and overlap a marker pulse.
+  - INT1 itself: 1057.83–1058.00 µs. The IMU is clean; the jitter is ours.
+- **Rule:** nothing at thread priority may mask interrupts for more than a few µs. Sample streaming cannot go through defmt/RTT; normal logging is limited to a short integer-only line at ≤ 1 Hz.

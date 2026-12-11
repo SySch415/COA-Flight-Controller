@@ -42,17 +42,24 @@ async fn main(_spawner: Spawner) {
     let mut board = Board::new(p);
     info!("COA firmware up");
 
-    match imu::configure(&mut board.imu_spi).await {
+    // match is an expression: each arm's last value becomes freq_fine.
+    let freq_fine = match imu::configure(&mut board.imu_spi).await {
         Ok(freq_fine) => {
             info!("IMU: configured (2000 dps, 16 g, 960 Hz, DRDY->INT1)");
-            info!(
-                "IMU: FREQ_FINE {} -> expected ODR {} Hz",
-                freq_fine,
-                960.0 * (1.0 + 0.0013 * freq_fine as f32),
-            );
+            freq_fine
         }
-        Err(e) => error!("IMU: configure failed: {}", e),
-    }
+        Err(e) => {
+            error!("IMU: configure failed: {}", e);
+            0 // nominal; nothing useful will run anyway
+        }
+    };
+    let period_us = common::period_us(freq_fine);
+    info!(
+        "IMU: FREQ_FINE {} -> ODR {} Hz, period {} us",
+        freq_fine,
+        common::odr_hz(freq_fine),
+        period_us,
+    );
 
     // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);
@@ -63,13 +70,14 @@ async fn main(_spawner: Spawner) {
         board.imu_int1,
         board.t_read_start,
         board.t_read_end,
+        period_us,
     )));
 
     let mut last_edges = imu::INT1_EDGES.load(Ordering::Relaxed);
 
     loop {
         Timer::after_millis(500).await;
-        board.led_status.toggle();
+        // board.led_status.toggle();
 
         let edges = imu::INT1_EDGES.load(Ordering::Relaxed);
         let int1_hz = edges.wrapping_sub(last_edges) * 2;
@@ -77,14 +85,19 @@ async fn main(_spawner: Spawner) {
 
         // swap(0): read this window's max and reset it in one step.
         let read_us_max = imu::READ_US_MAX.swap(0, Ordering::Relaxed);
+        let dt_us_max = imu::DT_US_MAX.swap(0, Ordering::Relaxed);
         let s = imu::LATEST.lock(|c| c.get());
 
+        board.led_status.set_high();
+
         info!(
-            "INT1 {} Hz, timeouts {}, read errors {}, max read {} us",
+            "INT1 {} Hz, timeouts {}, read errors {}, gaps {}, max read {} us, max dt {} us",
             int1_hz,
             imu::INT1_TIMEOUTS.load(Ordering::Relaxed),
             imu::READ_ERRORS.load(Ordering::Relaxed),
+            imu::GAPS.load(Ordering::Relaxed),
             read_us_max,
+            dt_us_max,
         );
         info!(
             "  seq {} t {} us  temp {} C  gyro mdps [{}, {}, {}]  accel mg [{}, {}, {}]",
@@ -98,5 +111,6 @@ async fn main(_spawner: Spawner) {
             from_fs16_to_mg(s.accel[1]),
             from_fs16_to_mg(s.accel[2]),
         );
+        board.led_status.set_low();
     }
 }

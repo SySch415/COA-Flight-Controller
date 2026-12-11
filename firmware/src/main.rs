@@ -74,7 +74,6 @@ async fn main(spawner: Spawner) {
         board.imu_int1,
         board.t_read_start,
         board.t_read_end,
-        board.debug_spike,
         period_us,
     )));
 

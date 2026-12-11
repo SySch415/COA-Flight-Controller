@@ -6,7 +6,7 @@ use common::ImuSample;
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::gpio::Output;
 use embassy_stm32::mode::Async;
-use embassy_time::{Delay, Duration, Instant, Timer, with_timeout};
+use embassy_time::{Delay, Duration, Instant, with_timeout};
 use embedded_hal_async::spi::SpiDevice;
 use lsm::prelude::*;
 use lsm6dsv320x_rs::asynchronous as lsm;
@@ -22,9 +22,6 @@ const CONFIG_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Max wait for INT1: ~5 sample periods at 960 Hz.
 const INT1_TIMEOUT: Duration = Duration::from_millis(5);
-
-/// DEBUG: INT1 -> read start. Reads too close to data-ready corrupt accel z.
-const READ_DELAY: Duration = Duration::from_micros(50);
 
 /// INT1 rising edges seen. Written by imu_task, read by lower priorities.
 pub static INT1_EDGES: AtomicU32 = AtomicU32::new(0);
@@ -167,13 +164,11 @@ pub async fn imu_task(
     mut int1: ExtiInput<'static, Async>,
     mut t_start: Output<'static>,
     mut t_end: Output<'static>,
-    mut debug_spike: Output<'static>,
     period_us: u32,
 ) {
     let mut seq: u32 = 0;
     // None until the first sample: no previous wake to compare against.
     let mut prev_wake: Option<Instant> = None;
-    let mut prev_z: Option<i16> = None;
 
     loop {
         if with_timeout(INT1_TIMEOUT, int1.wait_for_rising_edge())
@@ -183,8 +178,6 @@ pub async fn imu_task(
             INT1_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-
-        Timer::after(READ_DELAY).await;
 
         t_start.set_high();
         let t_wake = Instant::now();
@@ -213,15 +206,6 @@ pub async fn imu_task(
 
         match result {
             Ok((temp, gyro, accel)) => {
-                // DEBUG: analyzer trigger for the accel z spikes.
-                let z = accel[2];
-                if prev_z.is_some_and(|p| (z as i32 - p as i32).abs() > 500) {
-                    debug_spike.set_high();
-                } else {
-                    debug_spike.set_low();
-                }
-                prev_z = Some(z);
-
                 let sample = ImuSample {
                     seq,
                     t_us: t_wake.as_micros(),

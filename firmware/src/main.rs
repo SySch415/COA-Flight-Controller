@@ -43,7 +43,14 @@ async fn main(_spawner: Spawner) {
     info!("COA firmware up");
 
     match imu::configure(&mut board.imu_spi).await {
-        Ok(()) => info!("IMU: configured (2000 dps, 16 g, 960 Hz, DRDY->INT1)"),
+        Ok(freq_fine) => {
+            info!("IMU: configured (2000 dps, 16 g, 960 Hz, DRDY->INT1)");
+            info!(
+                "IMU: FREQ_FINE {} -> expected ODR {} Hz",
+                freq_fine,
+                960.0 * (1.0 + 0.0013 * freq_fine as f32),
+            );
+        }
         Err(e) => error!("IMU: configure failed: {}", e),
     }
 

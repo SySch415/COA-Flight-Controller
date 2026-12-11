@@ -49,3 +49,10 @@ Pieces 1–2 (empty task body, no SPI), 2026-12-10:
 - INT1 pulled from PF12: rate → 0, timeouts +~100 per 500 ms; recovers on reconnect.
 - Wake latency (CH0 rise → next CH2 edge): min 2.00 µs, max 2.25 µs → 0.25 µs jitter. Main loop logging over RTT at 2 Hz during capture.
 - Analyzer sample rate must be ≥ 24 MS/s; lower rates hide the µs-scale edges.
+
+Pieces 3–5 (burst read in task, polled loop removed), 2026-12-10:
+- Data sane: temp 23.5 °C, gyro bias (2, −2, −6) LSB, |a| ≈ 992 mg → burst offsets correct.
+- Read time (task wake → read end, `Instant`): max 83–85 µs. Wire time is 71.1 µs (15 B at 1.6875 MHz); Analyzer breakdown: CS low 80 µs = 5.0 µs CS→first SCK (DMA/SPI setup) + ~70 µs clocking (no gaps between bytes) + 4.9 µs last SCK→CS high (DMA-complete IRQ → executor wake → cleanup). ~10 µs fixed overhead per read, independent of SPI clock.
+- INT1 → read end ≈ 87 µs, inside the 200 µs budget (criterion 4).
+- 0 timeouts, 0 read errors.
+- **ODR is 946 Hz, not 960.** seq/t over 256 s ≈ 946–947 Hz; analyzer agrees. FREQ_FINE (0x4F) = −12 → expected 945.0 Hz: the IMU's internal oscillator, not a firmware or MCU clock fault. Criterion 1 reworded to the FREQ_FINE-corrected rate. Drop detection and GNC must use 1/ODR_expected or measured Δt, never 1/960.

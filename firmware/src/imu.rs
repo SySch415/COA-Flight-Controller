@@ -73,7 +73,8 @@ pub async fn check_whoami(spi: &mut ImuSpi) -> Result<(), ImuError> {
 }
 
 /// M1 config: ±2000 dps, ±16 g, 960 Hz, gyro data-ready pulsed on INT1.
-pub async fn configure(spi: &mut ImuSpi) -> Result<(), ImuError> {
+/// Returns INTERNAL_FREQ_FINE: ODR deviation from nominal, 0.13 % per LSB.
+pub async fn configure(spi: &mut ImuSpi) -> Result<i8, ImuError> {
     check_whoami(spi).await?;
 
     let mut sensor = lsm::Lsm6dsv320x::new_spi(spi, Delay);
@@ -111,7 +112,10 @@ pub async fn configure(spi: &mut ImuSpi) -> Result<(), ImuError> {
             .gy_setup(DataRate::_960hz, GyMode::HighPerformance)
             .await?;
 
-        Ok::<(), ImuError>(())
+        // Factory-measured ODR error of this chip's internal oscillator.
+        let freq_fine = sensor.odr_cal_reg_get().await?;
+
+        Ok::<i8, ImuError>(freq_fine)
     };
 
     with_timeout(CONFIG_TIMEOUT, sequence)

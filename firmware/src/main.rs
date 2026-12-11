@@ -3,6 +3,7 @@
 
 mod board;
 mod imu;
+mod stream;
 
 use core::sync::atomic::Ordering;
 
@@ -26,7 +27,7 @@ unsafe fn UART4() {
 }
 
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) {
+async fn main(spawner: Spawner) {
     let p = embassy_stm32::init(board::clock_config());
 
     // Cortex-M core peripherals. take() succeeds only once.
@@ -60,6 +61,10 @@ async fn main(_spawner: Spawner) {
         period_us,
     );
 
+    // Consumer first, so the channel is drained from the first sample.
+    // Thread mode, same executor as main.
+    spawner.spawn(unwrap!(stream::stream_task(board.stream_tx)));
+
     // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);
     let high = EXECUTOR_HIGH.start(interrupt::UART4);
@@ -83,13 +88,15 @@ async fn main(_spawner: Spawner) {
         last_edges = edges;
 
         info!(
-            "INT1 {} Hz, timeouts {}, read errors {}, gaps {}, max read {} us, max dt {} us",
+            "INT1 {} Hz, timeouts {}, read errors {}, gaps {}, max read {} us, max dt {} us, drops {}, tx errors {}",
             int1_hz,
             imu::INT1_TIMEOUTS.load(Ordering::Relaxed),
             imu::READ_ERRORS.load(Ordering::Relaxed),
             imu::GAPS.load(Ordering::Relaxed),
             imu::READ_US_MAX.swap(0, Ordering::Relaxed),
             imu::DT_US_MAX.swap(0, Ordering::Relaxed),
+            stream::DROPS.load(Ordering::Relaxed),
+            stream::TX_ERRORS.load(Ordering::Relaxed),
         );
     }
 }

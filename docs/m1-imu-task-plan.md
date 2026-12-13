@@ -70,3 +70,25 @@ UART streaming + status packet, 2026-12-11:
 - Samples (type 0x01) and a 1 Hz status packet (type 0x02) on USART3 at 921600 baud. defmt logs at boot only.
 - 10-min run (`tools/stream.py --seconds 600`): 567173 samples, 945.263 Hz, 0 seq gaps, 0 t gaps, 0 decode errors; firmware timeouts, read errors, gaps, drops, tx errors all +0. **Criterion 2 passes.**
 - One 14.9 ms gap (fw `gaps +1`, no seq gap) in an earlier run. Not reproduced; cause unknown.
+
+Dummy CPU load, 2026-12-12:
+- `load_task` (thread mode): busy 200 µs, yield, repeat. CPU never idles.
+- 10-min `stream.py` run under load: 0 gaps, fw counters +0.
+- Analyzer (10.7 s, 10110 INT1 edges): INT1 945.247 Hz (+0.024% vs 945.024 expected); read-start jitter 2.33 µs p-p; INT1 → read end max 88.79 µs; wake latency 2.25–3.88 µs (idle: 2.00–2.25); 0 outliers.
+- **Criteria 1, 3, 4, 5 pass.** Load only proves preemption; it does not mask interrupts.
+
+Accel z bit shift + static characterization, 2026-12-12:
+- Symptom: 1–4/s single-sample accel z spikes (≈ 2035 → ≈ 3815 LSB). The last two burst bytes arrive shifted left one bit (F4 07 → E8 0E).
+- Cause: the 65 µs DRDY pulse fell during the 85 µs read, always in bytes 11–12, just before accel z. Bits after that edge come out shifted. Accel y rarely shows it: its high byte is 0xFF.
+- Fix: SPI 1.6875 → 6.75 MHz (`Speed::Medium`). Read 28–33 µs, ends ≥ 29.8 µs before INT1 falls. **Rule: the burst read must end inside the DRDY pulse.**
+- Not the cause: SPI mode, pin slew, `drdy_xl` routing (worse), floating SDx/SCx. A 50 µs read delay also hid it; not understood, not used.
+- Analyzer (24 MS/s, 2.08 s, 1969 INT1 edges, load on): 945.257 Hz (+0.025%); jitter 1.75 µs p-p; INT1 → read end max 36.29 µs; wake latency 2.33–3.54 µs; 0 outliers. **Criteria 1, 3, 4, 5 pass.**
+- Static, 10 min (`tools/static_char.py`, 10 s cal, 5 s windows), 0 spikes:
+
+  | Axis | Gyro bias (dps) | Gyro std (dps) | Max residual (dps) | Accel std (mg) |
+  |---|---|---|---|---|
+  | x | 0.101 | 0.072 | 0.0036 | 0.99 |
+  | y | −0.203 | 0.074 | 0.0069 | 0.94 |
+  | z | −0.375 | 0.066 | 0.0039 | 1.25 |
+
+  **Criterion 7 passes; M-2 (< 0.05 dps) passes.**

@@ -14,7 +14,7 @@ use lsm6dsv320x_rs::asynchronous as lsm;
 use crate::board::ImuSpi;
 use crate::stream;
 
-/// Max time for one read (normally ~75 µs).
+/// Max time for one read (normally ~30 µs).
 const READ_TIMEOUT: Duration = Duration::from_millis(5);
 
 /// Max time for the whole configuration sequence.
@@ -38,8 +38,12 @@ pub enum ImuError {
     WrongId(u8),
     /// Software reset never completed.
     ResetStuck,
-    /// Other driver error.
-    Driver,
+    /// Driver refused: register state inconsistent with the request.
+    InvalidConfig,
+    /// Register bank switch failed.
+    MemBank,
+    /// Driver rejected a value.
+    Unexpected,
 }
 
 /// Lets `?` convert driver errors into ImuError.
@@ -48,7 +52,11 @@ impl<E> From<lsm::Error<E>> for ImuError {
         match e {
             lsm::Error::Bus(_) => ImuError::Bus,
             lsm::Error::HwNoResponse => ImuError::ResetStuck,
-            _ => ImuError::Driver,
+            lsm::Error::InvalidConfiguration => ImuError::InvalidConfig,
+            lsm::Error::FailedToReadMemBank | lsm::Error::FailedToSetMemBank(_) => {
+                ImuError::MemBank
+            }
+            lsm::Error::UnexpectedValue => ImuError::Unexpected,
         }
     }
 }
@@ -76,49 +84,67 @@ pub async fn configure(spi: &mut ImuSpi) -> Result<i8, ImuError> {
     check_whoami(spi).await?;
 
     let mut sensor = lsm::Lsm6dsv320x::new_spi(spi, Delay);
+    // Last step started, logged on failure.
+    let mut step: u8 = 0;
 
     // One future, so a single timeout covers every step.
     let sequence = async {
         // Reset to defaults (sensors off).
+        step = 1;
         sensor.sw_reset().await?;
 
         // SPI only: disable I2C/I3C.
+        step = 2;
         sensor.ui_i2c_i3c_mode_set(UiI2cI3cMode::Disable).await?;
 
         // Multi-byte reads step through registers.
+        step = 3;
         sensor.auto_increment_set(1).await?;
         // Don't update output registers mid-read.
+        step = 4;
         sensor.block_data_update_set(1).await?;
 
+        step = 5;
         sensor.gy_full_scale_set(GyFullScale::_2000dps).await?;
+        step = 6;
         sensor.xl_full_scale_set(XlFullScale::_16g).await?;
 
         // Pulsed, not latched: a missed sample can't leave INT1 stuck high.
+        step = 7;
         sensor.data_ready_mode_set(DataReadyMode::Pulsed).await?;
         // Gyro data-ready only: one edge per sample.
         let route = PinInt1Route {
             drdy_g: 1,
             ..Default::default()
         };
+        step = 8;
         sensor.pin_int1_route_set(&route).await?;
 
         // Enable sensors last.
+        step = 9;
         sensor
             .xl_setup(DataRate::_960hz, XlMode::HighPerformance)
             .await?;
+        step = 10;
         sensor
             .gy_setup(DataRate::_960hz, GyMode::HighPerformance)
             .await?;
 
         // Factory-measured ODR error of this chip's internal oscillator.
+        step = 11;
         let freq_fine = sensor.odr_cal_reg_get().await?;
 
         Ok::<i8, ImuError>(freq_fine)
     };
 
-    with_timeout(CONFIG_TIMEOUT, sequence)
+    let result = with_timeout(CONFIG_TIMEOUT, sequence)
         .await
-        .map_err(|_| ImuError::Timeout)?
+        .map_err(|_| ImuError::Timeout)
+        .and_then(|r| r);
+    if let Err(e) = &result {
+        defmt::error!("IMU: configure step {} failed: {}", step, e);
+    }
+    result
 }
 
 /// SPI read command for OUT_TEMP_L (0x20): bit 7 set = read.

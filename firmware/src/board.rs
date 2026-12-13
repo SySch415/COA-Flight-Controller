@@ -58,8 +58,9 @@ bind_interrupts!(struct Irqs {
 
 pub const STREAM_BAUD: u32 = 921_600;
 
-/// IMU SPI clock: 108 MHz / 64
-pub const IMU_SPI_HZ: u32 = 1_687_500;
+/// IMU SPI clock: 108 MHz / 16. The burst read must end before the
+/// 65 µs DRDY pulse falls; INT1 falling mid-read shifts the later bits.
+pub const IMU_SPI_HZ: u32 = 6_750_000;
 
 /// SPI1 bus + IMU chip select
 pub type ImuSpi = ExclusiveDevice<Spi<'static, Async, Master>, Output<'static>, Delay>;
@@ -104,7 +105,7 @@ impl Board {
         spi_cfg.mode = spi::MODE_3; // CPOL=1, CPHA=1
         spi_cfg.frequency = Hertz(IMU_SPI_HZ);
         spi_cfg.miso_pull = Pull::Up; // no device reads 0xFF, not noise
-        spi_cfg.gpio_speed = Speed::Low;
+        spi_cfg.gpio_speed = Speed::Medium;
 
         let spi1 = Spi::new(
             p.SPI1,     // peripheral

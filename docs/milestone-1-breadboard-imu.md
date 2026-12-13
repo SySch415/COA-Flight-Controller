@@ -65,7 +65,7 @@ Rule: anything that does not touch hardware goes in `common/` and gets unit test
 - Accel (low-g): ±16 g
 - ODR: 960 Hz nominal (both). The real rate is set by the IMU's internal oscillator: ODR = 960 × (1 + 0.0013 × FREQ_FINE), FREQ_FINE = register 0x4F (signed, per chip). Breadboard unit: FREQ_FINE = −12 → 945.0 Hz. Firmware and GNC use measured Δt, never 1/960.
 - Data-ready on INT1
-- SPI: start at 1–2 MHz on breadboard wires, then raise toward 8–10 MHz once the data is clean
+- SPI: 6.75 MHz. The burst read must end before the 65 µs DRDY pulse falls; a read across that edge corrupts the later bytes
 - The IMU gets its own SPI bus (SPI1). Later sensors and flash share a second bus.
 
 ## Success criteria
@@ -91,6 +91,8 @@ Rule: anything that does not touch hardware goes in `common/` and gets unit test
 ## Known risks
 
 - **Breadboard SPI signal integrity:** long jumper wires cause corrupt reads at high clock speeds. Keep wires short and verify with the IMU's WHO_AM_I register and data sanity checks. The analyzer's SPI decode will show corrupt frames directly.
+- **Unpowered logic analyzer:** with probes attached and no USB power it loads the bus and IMU config fails. Power it first; unclip before unplugging.
+- **PCB:** tie IMU SDx/SCx to GND (DS14623 Table 2); the MKI251A leaves them floating.
 - **Async learning curve:** expect the first week to go to Embassy setup, `'static` tasks, and sharing peripherals between tasks.
 - **Scope creep:** do not add the baro or flash "while you're in there." Close this milestone first.
 
@@ -99,5 +101,5 @@ Rule: anything that does not touch hardware goes in `common/` and gets unit test
 - [ ] Repo with `firmware/`, `common/`, `tools/`
 - [x] Logic analyzer captures for criteria 1, 3, 4, 5
 - [x] 10-minute run log showing zero gaps
-- [ ] Static characterization results (bias and noise table)
+- [x] Static characterization results (bias and noise table)
 - [ ] Short notes file: what worked, what broke, measured numbers

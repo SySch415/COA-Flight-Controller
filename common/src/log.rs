@@ -299,7 +299,7 @@ impl Record {
                 code: r.u8(),
                 arg: r.u32(),
             },
-            _ => Self::Status(Status {
+            TYPE_STATUS => Self::Status(Status {
                 seq: r.u32(),
                 t_us: r.u32(),
                 imu_temp: r.i16(),
@@ -312,6 +312,7 @@ impl Record {
                 imu_hwm: r.u16(),
                 baro_hwm: r.u16(),
             }),
+            _ => return Err(Error::Type(t)),
         };
         Ok((rec, n))
     }

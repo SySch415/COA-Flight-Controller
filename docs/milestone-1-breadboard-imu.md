@@ -102,4 +102,4 @@ Rule: anything that does not touch hardware goes in `common/` and gets unit test
 - [x] Logic analyzer captures for criteria 1, 3, 4, 5
 - [x] 10-minute run log showing zero gaps
 - [x] Static characterization results (bias and noise table)
-- [ ] Short notes file: what worked, what broke, measured numbers
+- [x] Short notes file: what worked, what broke, measured numbers ([m1-notes.md](m1-notes.md))

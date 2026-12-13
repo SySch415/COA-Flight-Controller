@@ -14,14 +14,17 @@ There is no SD card, landing detection, GNSS, radio, or estimation yet.
 
 | Item      | Part                           | Approx. cost | Notes        |
 | --------- | ------------------------------ | ------------ | ------------ |
-| NOR flash | Adafruit 5643 (W25Q128, 16 MB) | ~$5          | SPI only     |
+| NOR flash | Adafruit 5643 (W25Q128JVSQ, 16 MB) | ~$5      | SPI only     |
 | Barometer | Adafruit 6407 (BMP581)         | ~$17         | Use SPI mode |
 
 Bus plan:
 
 - SPI1: IMU only (unchanged from M1)
-- SPI2: NOR flash
-- Baro: its own bus (SPI3 or I2C) if pins allow. See "Bus sharing" under risks.
+- SPI3: NOR flash (DMA1 streams 0/2 RX, 5/7 TX)
+- SPI4: baro (DMA2 stream 0 RX, stream 1 TX)
+- USART3 RX (PD9): commands
+
+SPI2 is not usable: its DMA is fixed to DMA1 streams 3/4, and USART3 TX (the M1 stream) can only use streams 3 or 4.
 
 ## Log format (lives in `common/`)
 
@@ -30,19 +33,20 @@ Bus plan:
   - IMU record ≈ 24 B: type (1) + seq (4) + timestamp (4) + 6 × i16 raw (12) + pad (1) + CRC-16 (2)
   - Baro record ≈ 16 B: raw pressure + temperature
   - Event record: arm, start, stop, errors, flash-full
-- Records are packed into 256 B flash pages.
+- Records are packed into 256 B flash pages. A record never crosses a page boundary; the unused tail stays 0xFF. Type 0xFF is invalid.
 - The host dump tool is written in Rust and uses the same `common` crate. Firmware and tool then share one format definition, so they can't drift apart. Python stays for plotting only.
 
 ### Storage budget
 
-IMU 960 Hz × 24 B ≈ 23 KB/s, plus baro 50 Hz × 16 B ≈ 0.8 KB/s, gives ≈ 24 KB/s.
-16 MB / 24 KB/s ≈ **11 minutes** at full rate. That covers the 10-minute test, but not long pad holds. Pad-rate logging gets solved in a later milestone.
+IMU 945 Hz (measured, M1) × 24 B ≈ 22.7 KB/s, plus baro 50 Hz × 16 B ≈ 0.8 KB/s, gives ≈ 23.5 KB/s.
+16 MiB / 23.5 KB/s ≈ **11.9 minutes** at full rate. That covers the 10-minute test, but not long pad holds. Pad-rate logging gets solved in a later milestone.
 
 ## NOR flash rules (from requirements L-1, L-9)
 
 - **Pre-erase before logging starts.** An explicit `erase` command runs in an idle/PAD state. The logger never issues an erase command.
 - **Program sequentially only.** Page-program into already-erased flash.
-- **Find the end of the log** at boot by scanning for the first erased (0xFF) page. No separate index that can get out of sync.
+- **Find the end of the log** at boot by scanning for the first erased (0xFF) page. No separate index that can get out of sync. A partly programmed page is skipped, never reprogrammed.
+- **After any reset** logging stays stopped until an explicit `start`.
 - **Flash full:** stop logging, write an event record if there's room, and set a flag. Never wrap around.
 - **Bus use:** send the page-program command, then release the bus while the chip is busy. Poll its status in separate short transactions, so the bus is never held for the full program time.
 
@@ -53,14 +57,14 @@ Check the W25Q128 datasheet for page-program time (typ. well under 1 ms, max a f
 | Priority | Executor           | Work                                                                                                                   |
 | -------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------- |
 | Highest  | Interrupt executor | IMU data path, **unchanged from M1**                                                                                   |
-| Medium   | Interrupt executor | Baro at 50 Hz (data-ready interrupt or timer) → push to channel                                                        |
+| Medium   | Interrupt executor | Baro at 50 Hz (data-ready interrupt), P2 executor → push to channel                                                    |
 | Lowest   | Main executor      | Logger: drain channels → build records → fill page buffer → program NOR. Command handler: erase / start / stop / dump. |
 
 The channels between tasks must be sized so that a worst-case page-program stall never overflows them. Measure this; don't assume it.
 
 ## Barometer
 
-- BMP581 config: 50 Hz output rate; oversampling and IIR filter chosen to balance noise against lag. Write down the choice and the reason.
+- BMP581 config: normal mode, 50 Hz output rate, data-ready interrupt, MCU timestamp per sample; oversampling and IIR filter chosen to balance noise against lag. Write down the choice and the reason.
 - **Write Rust driver** on the `embedded-hal(-async)` interfaces. Keep it hardware-independent so it can be unit-tested on the host with a mock SPI (e.g. `embedded-hal-mock`).
 
 ## Success criteria
@@ -72,9 +76,9 @@ The channels between tasks must be sized so that a worst-case page-program stall
 | 3   | Integrity             | 100% of records pass CRC on dump                                                                                      |
 | 4   | Queue headroom        | Report logger channel high-water mark; it must never overflow, with 50% headroom                                      |
 | 5   | No in-flight erase    | SPI decode of a logging run shows zero erase commands                                                                 |
-| 6   | Power-cut recovery    | Cut power mid-log; log parses up to the last complete page (≤ 1 page lost), with no corrupt records reported as valid |
+| 6   | Power-cut recovery    | Cut power mid-log; ≤ 1 page lost; a record is accepted only if CRC passes, `seq` = previous + 1, and `t_us` increases |
 | 7   | Flash full            | Fill the flash completely → logging stops cleanly, flag is set, no wraparound                                         |
-| 8   | Baro rate             | 50 Hz ±1%                                                                                                             |
+| 8   | Baro rate             | Measured rate within M-7 (20–100 Hz); zero baro seq/timestamp gaps                                                    |
 | 9   | Baro characterization | 60 s static capture → noise in Pa and m, compared against requirement M-7                                             |
 | 10  | Driver tests          | BMP581 driver unit tests pass on the host                                                                             |
 | 11  | Dump tooling          | Rust dump tool → CSV → Python plots of IMU, baro, and timing                                                          |

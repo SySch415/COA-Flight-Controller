@@ -8,15 +8,26 @@ In progress.
 
 NUCLEO-F722ZE, SPI3 mode 0 at 6.75 MHz (54 MHz / 8). Adafruit 5643 VIN from Nucleo 3V3; breakout 3V3 pin unconnected.
 
-| Read | Value | Meaning |
-|---|---|---|
-| JEDEC ID | EF 40 18 | W25Q128JV-IQ/JQ |
-| SR1 | 0x00 | not busy, BP2–0 = 0 |
-| SR2 | 0x02 | QE = 1, CMP = 0 |
-| SR3 | 0x60 | drive 25 %, WPS = 0 |
+| Read     | Value    | Meaning             |
+| -------- | -------- | ------------------- |
+| JEDEC ID | EF 40 18 | W25Q128JV-IQ/JQ     |
+| SR1      | 0x00     | not busy, BP2–0 = 0 |
+| SR2      | 0x02     | QE = 1, CMP = 0     |
+| SR3      | 0x60     | drive 25 %, WPS = 0 |
 
 QE = 1 is factory-fixed on IQ parts: /WP and /HOLD act as IO2/IO3, so write-protect and hold are disabled and their breakout wiring does not matter.
 
+### W25Q128JV (step 3b, 2026-12-14)
+
+`cargo run --release --features nor-test`, sector 0x123000, one run. Times include the poll interval.
+
+| Step         | Result  | Poll  | Typ / max (from DS: pg 65) |
+| ------------ | ------- | ----- | -------------------------- |
+| Sector erase | 62.4 ms | 1 ms  | 45 / 400 ms                |
+| Page program | 732 µs  | 20 µs | 0.4 / 3 ms                 |
+| Blank check  | PASS    |       |                            |
+| Verify       | PASS    |       |                            |
+
 ## Carry forward
 
-- **PCB:** W25Q128JV output drive is 25 % (SR3 DRV1:DRV0 = 11, IQ factory default, DS §7.1.6). Fine at 6.75 MHz on the breadboard. If SPI3 runs faster on the PCB, check MISO edges on a scope; raise drive with a volatile SR3 write at boot only if needed.
+- **PCB:** W25Q128JV output drive is 25 % (SR3 DRV1:DRV0 = 11, IQ factory default, DS). Fine at 6.75 MHz on the breadboard. If SPI3 runs faster on the PCB, check MISO edges on a scope; raise drive with a volatile SR3 write at boot only if needed.

@@ -46,5 +46,5 @@ async fn steps<SPI: SpiDevice>(nor: &mut W25q<SPI>) -> Result<bool, Error<SPI::E
 }
 
 fn is_blank(buf: &[u8]) -> bool {
-    buf.iter().any(|&b| 0xFF == b)
+    buf.iter().all(|&b| 0xFF == b)
 }

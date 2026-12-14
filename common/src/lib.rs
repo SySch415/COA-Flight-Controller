@@ -1,8 +1,9 @@
 //! Hardware-independent code shared by the firmware and host tools.
-//! Nothing in here may touch registers or peripherals.
+//! Nothing in here may touch registers or peripherals; drivers go through embedded-hal traits.
 
 #![cfg_attr(not(test), no_std)] // applies no_std when build is not in test
 
+pub mod bmp581;
 pub mod log;
 pub mod packet;
 

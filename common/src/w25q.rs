@@ -65,7 +65,7 @@ fn addr_bytes(addr: u32) -> [u8; 3] {
 }
 
 fn check<E>(addr: u32, align: u32, len: usize) -> Result<(), Error<E>> {
-    if addr % align != 0 {
+    if !addr.is_multiple_of(align) {
         return Err(Error::Unaligned(addr));
     }
     if addr as usize + len > CAPACITY as usize {
@@ -210,6 +210,18 @@ mod tests {
         ]
     }
 
+    fn wr(bytes: &[u8]) -> Vec<T<u8>> {
+        vec![
+            T::transaction_start(),
+            T::write_vec(bytes.to_vec()),
+            T::transaction_end(),
+        ]
+    }
+
+    fn write_enable(sr1: u8) -> Vec<T<u8>> {
+        [wr(&[CMD_WRITE_ENABLE]), rd(CMD_READ_SR1, &[sr1])].concat()
+    }
+
     fn with_dev<R>(expect: &[T<u8>], f: impl AsyncFnOnce(&mut W25q<Mock<u8>>) -> R) -> R {
         let mut spi = Mock::new(expect);
         let mut dev = W25q::new(spi.clone());
@@ -271,5 +283,108 @@ mod tests {
         assert!(!s(0x00, 0x02, 0x04).unprotected()); // WPS: individual block locks
         assert!(s(0x03, 0x02, 0x00).unprotected()); // BUSY, WEL are not protection
         assert!(s(0x03, 0x02, 0x00).busy());
+    }
+
+    #[test]
+    fn read_sends_address_msb_first() {
+        let expect = [
+            T::transaction_start(),
+            T::write_vec(vec![CMD_READ_DATA, 0x12, 0x34, 0x56]),
+            T::read_vec(vec![1, 2, 3, 4]),
+            T::transaction_end(),
+        ];
+        let mut buf = [0u8; 4];
+        let r = with_dev(&expect, async |d| d.read(0x123456, &mut buf).await);
+        assert_eq!(r, Ok(()));
+        assert_eq!(buf, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn page_program_bytes() {
+        let data: [u8; PAGE_LEN] = core::array::from_fn(|i| i as u8);
+        let expect = [
+            write_enable(SR1_WEL),
+            vec![
+                T::transaction_start(),
+                T::write_vec(vec![CMD_PAGE_PROGRAM, 0x12, 0x30, 0x00]),
+                T::write_vec(data.to_vec()),
+                T::transaction_end(),
+            ],
+        ]
+        .concat();
+        let r = with_dev(&expect, async |d| d.page_program(0x123000, &data).await);
+        assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn sector_erase_bytes() {
+        let expect = [
+            write_enable(SR1_WEL),
+            wr(&[CMD_SECTOR_ERASE, 0x12, 0x30, 0x00]),
+        ]
+        .concat();
+        let r = with_dev(&expect, async |d| d.sector_erase(0x123000).await);
+        assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn bad_addresses_send_nothing() {
+        let page = [0u8; PAGE_LEN];
+        let mut buf = [0u8; 2];
+        with_dev(&[], async |d| {
+            assert_eq!(
+                d.page_program(0x123080, &page).await,
+                Err(Error::Unaligned(0x123080))
+            );
+            assert_eq!(
+                d.sector_erase(0x123100).await,
+                Err(Error::Unaligned(0x123100))
+            );
+            assert_eq!(
+                d.page_program(CAPACITY, &page).await,
+                Err(Error::OutOfRange(CAPACITY))
+            );
+            assert_eq!(
+                d.read(CAPACITY - 1, &mut buf).await,
+                Err(Error::OutOfRange(CAPACITY - 1))
+            );
+        });
+    }
+
+    #[test]
+    fn write_enable_not_latched() {
+        let r = with_dev(&write_enable(0x00), async |d| d.sector_erase(0).await);
+        assert_eq!(r, Err(Error::WriteEnable(0x00)));
+    }
+
+    #[test]
+    fn write_enable_while_busy() {
+        let r = with_dev(&write_enable(SR1_WEL | SR1_BUSY), async |d| {
+            d.sector_erase(0).await
+        });
+        assert_eq!(r, Err(Error::WriteEnable(0x03)));
+    }
+
+    #[test]
+    fn wait_ready_after_busy_polls() {
+        let expect = [
+            rd(CMD_READ_SR1, &[0x03]),
+            rd(CMD_READ_SR1, &[0x03]),
+            rd(CMD_READ_SR1, &[0x00]),
+        ]
+        .concat();
+        let r = with_dev(&expect, async |d| {
+            d.wait_ready(&mut NoopDelay::new(), 100, 5).await
+        });
+        assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn wait_ready_times_out_on_missing_chip() {
+        let expect = [rd(CMD_READ_SR1, &[0xFF]), rd(CMD_READ_SR1, &[0xFF])].concat();
+        let r = with_dev(&expect, async |d| {
+            d.wait_ready(&mut NoopDelay::new(), 100, 2).await
+        });
+        assert_eq!(r, Err(Error::Timeout(0xFF)));
     }
 }

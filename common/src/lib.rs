@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(test), no_std)] // applies no_std when build is not in test
 
+pub mod log;
 pub mod packet;
 
 /// One raw IMU sample, as read from the LSM6DSV320X output registers.

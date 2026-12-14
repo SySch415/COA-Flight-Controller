@@ -5,6 +5,8 @@ mod board;
 mod imu;
 #[cfg(feature = "load-test")]
 mod load;
+#[cfg(feature = "nor-test")]
+mod nor_test;
 mod stream;
 
 use common::w25q::W25q;
@@ -78,6 +80,8 @@ async fn main(spawner: Spawner) {
         ),
         Err(e) => error!("NOR: status read failed: {}", Debug2Format(&e)),
     }
+    #[cfg(feature = "nor-test")]
+    nor_test::run(&mut nor).await;
 
     // Consumer first, so the channel is drained from the first sample.
     // Thread mode, same executor as main.

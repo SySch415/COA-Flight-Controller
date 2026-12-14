@@ -6,6 +6,7 @@
 pub mod bmp581;
 pub mod log;
 pub mod packet;
+pub mod w25q;
 
 /// One raw IMU sample, as read from the LSM6DSV320X output registers.
 /// Values are left as raw counts; scaling to dps / g happens elsewhere so the

@@ -47,10 +47,13 @@ pub fn clock_config() -> Config {
 }
 
 // SPI1 DMA: TX = DMA2 stream 3, RX = DMA2 stream 2
+// SPI3 DMA: TX = DMA1 stream 5, RX = DMA1 stream 0
 // USART3 TX DMA: DMA1 stream 3, request 4.
 // EXTI lines 10-15 share one interrupt; PF12 (IMU INT1) is line 12.
 bind_interrupts!(struct Irqs {
+    DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
     DMA1_STREAM3 => dma::InterruptHandler<peripherals::DMA1_CH3>;
+    DMA1_STREAM5 => dma::InterruptHandler<peripherals::DMA1_CH5>;
     DMA2_STREAM2 => dma::InterruptHandler<peripherals::DMA2_CH2>;
     DMA2_STREAM3 => dma::InterruptHandler<peripherals::DMA2_CH3>;
     EXTI15_10 => exti::InterruptHandler<interrupt::typelevel::EXTI15_10>;
@@ -62,8 +65,13 @@ pub const STREAM_BAUD: u32 = 921_600;
 /// 65 µs DRDY pulse falls; INT1 falling mid-read shifts the later bits.
 pub const IMU_SPI_HZ: u32 = 6_750_000;
 
+/// NOR SPI clock: 54 MHz / 8.
+pub const NOR_SPI_HZ: u32 = 6_750_000;
+
 /// SPI1 bus + IMU chip select
 pub type ImuSpi = ExclusiveDevice<Spi<'static, Async, Master>, Output<'static>, Delay>;
+/// SPI3 bus + NOR chip select
+pub type NorSpi = ExclusiveDevice<Spi<'static, Async, Master>, Output<'static>, Delay>;
 
 /// Configured board resources.
 pub struct Board {
@@ -71,6 +79,8 @@ pub struct Board {
     pub led_status: Output<'static>,
     /// LSM6DSV320X on SPI1.
     pub imu_spi: ImuSpi,
+    /// W25Q128JV NOR flash on SPI3.
+    pub nor_spi: NorSpi,
     /// IMU data-ready (INT1), rising edge per sample.
     pub imu_int1: ExtiInput<'static, Async>,
     /// Analyzer marker: high while a sample read is in progress.
@@ -92,6 +102,10 @@ impl Board {
     /// | SPI1 MOSI| PA7  | CN7-14 (D11) |
     /// | IMU CS   | PD14 | CN7-16 (D10) |
     /// | IMU INT1 | PF12 | CN7-20 (D8)  |
+    /// | SPI3 SCK | PC10 | CN8-6 (D45)  |
+    /// | SPI3 MISO| PC11 | CN8-8 (D46)  |
+    /// | SPI3 MOSI| PC12 | CN8-10 (D47) |
+    /// | NOR CS   | PD2  | CN8-12 (D48) |
     /// | T start  | PF13 | CN10-2 (D7)  |
     /// | T end    | PF14 | CN10-8 (D4)  |
     /// | VCP TX   | PD8  | ST-LINK (UM1974 Table 9, SB5 ON) |
@@ -122,6 +136,26 @@ impl Board {
         // Output's error type is Infallible, so `let Ok` needs no `else`;
         let Ok(imu_spi) = ExclusiveDevice::new(spi1, imu_cs, Delay);
 
+        let nor_cs = Output::new(p.PD2, Level::High, Speed::VeryHigh);
+
+        let mut nor_cfg = spi::Config::default();
+        nor_cfg.mode = spi::MODE_0;
+        nor_cfg.frequency = Hertz(NOR_SPI_HZ);
+        nor_cfg.miso_pull = Pull::Up;
+        nor_cfg.gpio_speed = Speed::Medium;
+
+        let spi3 = Spi::new(
+            p.SPI3,     // peripheral
+            p.PC10,     // SCK
+            p.PC12,     // MOSI
+            p.PC11,     // MISO
+            p.DMA1_CH5, // TX DMA
+            p.DMA1_CH0, // RX DMA
+            Irqs,       // DMA IRQ bindings
+            nor_cfg,    // config
+        );
+        let Ok(nor_spi) = ExclusiveDevice::new(spi3, nor_cs, Delay);
+
         // INT1 is push-pull from the IMU; pull-down keeps it low if unwired.
         let imu_int1 = ExtiInput::new(p.PF12, p.EXTI12, Pull::Down, Irqs);
 
@@ -141,6 +175,7 @@ impl Board {
         Self {
             led_status,
             imu_spi,
+            nor_spi,
             imu_int1,
             t_read_start,
             t_read_end,

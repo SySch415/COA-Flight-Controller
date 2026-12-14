@@ -12,4 +12,4 @@ embassy-futures = { version = "0.1.2"}
 embedded-hal-mock = {version = "0.11.1", features = [
   "eh1",
   "embedded-hal-async"
-] }
+], default-features = false }

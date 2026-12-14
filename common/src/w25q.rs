@@ -7,6 +7,14 @@ const CMD_JEDEC_ID: u8 = 0x9F;
 const CMD_READ_SR1: u8 = 0x05;
 const CMD_READ_SR2: u8 = 0x35;
 const CMD_READ_SR3: u8 = 0x15;
+const CMD_WRITE_ENABLE: u8 = 0x06;
+const CMD_READ_DATA: u8 = 0x03;
+const CMD_PAGE_PROGRAM: u8 = 0x02;
+const CMD_SECTOR_ERASE: u8 = 0x20;
+
+pub const PAGE_LEN: usize = 256;
+pub const SECTOR_LEN: u32 = 4096;
+pub const CAPACITY: u32 = 16 * 1024 * 1024;
 
 /// Winbond EFh, W25Q128JV-IQ/JQ 4018h. IM/JM parts report EF 70 18.
 pub const JEDEC_ID: [u8; 3] = [0xEF, 0x40, 0x18];
@@ -15,6 +23,7 @@ pub const JEDEC_ID: [u8; 3] = [0xEF, 0x40, 0x18];
 const POWER_UP_MS: u32 = 5;
 
 const SR1_BUSY: u8 = 1 << 0;
+const SR1_WEL: u8 = 1 << 1;
 const SR1_BP: u8 = 0b111 << 2;
 const SR2_CMP: u8 = 1 << 6;
 const SR3_WPS: u8 = 1 << 2;
@@ -41,6 +50,28 @@ impl Status {
 pub enum Error<E> {
     Spi(E),
     JedecId([u8; 3]),
+    /// SR1 after Write Enable: WEL not set, or still BUSY (the chip ignores commands while busy).
+    WriteEnable(u8),
+    /// SR1 at the last poll.
+    Timeout(u8),
+    Unaligned(u32),
+    OutOfRange(u32),
+}
+
+/// 24-bit address, MSB first.
+fn addr_bytes(addr: u32) -> [u8; 3] {
+    let [_, a2, a1, a0] = addr.to_be_bytes();
+    [a2, a1, a0]
+}
+
+fn check<E>(addr: u32, align: u32, len: usize) -> Result<(), Error<E>> {
+    if addr % align != 0 {
+        return Err(Error::Unaligned(addr));
+    }
+    if addr as usize + len > CAPACITY as usize {
+        return Err(Error::OutOfRange(addr));
+    }
+    Ok(())
 }
 
 pub struct W25q<SPI> {

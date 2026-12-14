@@ -107,6 +107,78 @@ impl<SPI: SpiDevice> W25q<SPI> {
         })
     }
 
+    pub async fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), Error<SPI::Error>> {
+        check(addr, 1, buf.len())?;
+        let [a2, a1, a0] = addr_bytes(addr);
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&[CMD_READ_DATA, a2, a1, a0]),
+                Operation::Read(buf),
+            ])
+            .await
+            .map_err(Error::Spi)
+    }
+
+    /// Starts programming one page and returns; follow with `wait_ready`.
+    pub async fn page_program(
+        &mut self,
+        addr: u32,
+        data: &[u8; PAGE_LEN],
+    ) -> Result<(), Error<SPI::Error>> {
+        check(addr, PAGE_LEN as u32, PAGE_LEN)?;
+        self.write_enable().await?;
+        let [a2, a1, a0] = addr_bytes(addr);
+        self.spi
+            .transaction(&mut [
+                Operation::Write(&[CMD_PAGE_PROGRAM, a2, a1, a0]),
+                Operation::Write(data),
+            ])
+            .await
+            .map_err(Error::Spi)
+    }
+
+    /// Starts erasing one 4 KB sector and returns; follow with `wait_ready`.
+    pub async fn sector_erase(&mut self, addr: u32) -> Result<(), Error<SPI::Error>> {
+        check(addr, SECTOR_LEN, SECTOR_LEN as usize)?;
+        self.write_enable().await?;
+        let [a2, a1, a0] = addr_bytes(addr);
+        self.spi
+            .write(&[CMD_SECTOR_ERASE, a2, a1, a0])
+            .await
+            .map_err(Error::Spi)
+    }
+
+    /// Polls BUSY in separate short transactions, `poll_us` apart. Gives up
+    /// after `max_polls`: a missing chip reads 0xFF, which is busy forever.
+    pub async fn wait_ready(
+        &mut self,
+        delay: &mut impl DelayNs,
+        poll_us: u32,
+        max_polls: u32,
+    ) -> Result<(), Error<SPI::Error>> {
+        let mut sr1 = 0;
+        for _ in 0..max_polls {
+            sr1 = self.read_reg(CMD_READ_SR1).await?;
+            if sr1 & SR1_BUSY == 0 {
+                return Ok(());
+            }
+            delay.delay_us(poll_us).await;
+        }
+        Err(Error::Timeout(sr1))
+    }
+
+    async fn write_enable(&mut self) -> Result<(), Error<SPI::Error>> {
+        self.spi
+            .write(&[CMD_WRITE_ENABLE])
+            .await
+            .map_err(Error::Spi)?;
+        let sr1 = self.read_reg(CMD_READ_SR1).await?;
+        if sr1 & (SR1_WEL | SR1_BUSY) != SR1_WEL {
+            return Err(Error::WriteEnable(sr1));
+        }
+        Ok(())
+    }
+
     async fn read_reg(&mut self, cmd: u8) -> Result<u8, Error<SPI::Error>> {
         let mut b = [0u8];
         self.cmd_read(cmd, &mut b).await?;

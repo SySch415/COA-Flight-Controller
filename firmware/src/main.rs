@@ -7,11 +7,12 @@ mod imu;
 mod load;
 mod stream;
 
-use defmt::{error, info, unwrap};
+use common::w25q::W25q;
+use defmt::{Debug2Format, error, info, unwrap};
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
-use embassy_time::Timer;
+use embassy_time::{Delay, Timer};
 use {defmt_rtt as _, panic_probe as _};
 
 use board::Board;
@@ -60,6 +61,23 @@ async fn main(spawner: Spawner) {
         common::odr_hz(freq_fine),
         period_us,
     );
+
+    let mut nor = W25q::new(board.nor_spi);
+    match nor.init(&mut Delay).await {
+        Ok(()) => info!("NOR: JEDEC ID EF 40 18"),
+        Err(e) => error!("NOR: init failed: {}", Debug2Format(&e)),
+    }
+    match nor.status().await {
+        Ok(s) => info!(
+            "NOR: SR1 {=u8:#04x} SR2 {=u8:#04x} SR3 {=u8:#04x} busy {} unprotected {}",
+            s.sr1,
+            s.sr2,
+            s.sr3,
+            s.busy(),
+            s.unprotected(),
+        ),
+        Err(e) => error!("NOR: status read failed: {}", Debug2Format(&e)),
+    }
 
     // Consumer first, so the channel is drained from the first sample.
     // Thread mode, same executor as main.

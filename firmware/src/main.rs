@@ -40,19 +40,16 @@ unsafe fn UART5() {
 async fn main(spawner: Spawner) {
     let p = embassy_stm32::init(board::clock_config());
 
-    // Cortex-M core peripherals. take() succeeds only once.
     let mut cp = cortex_m::Peripherals::take().unwrap();
-    // I-cache only. D-cache stays off until DMA buffers are cache-safe.
+    // I-cache only for now
     cp.SCB.enable_icache();
 
     let clocks = embassy_stm32::rcc::clocks(&p.RCC);
     info!("clocks: {}", clocks);
 
-    // Board takes ownership of all peripherals.
     let mut board = Board::new(p);
     info!("COA firmware up");
 
-    // match is an expression: each arm's last value becomes freq_fine.
     let freq_fine = match imu::configure(&mut board.imu_spi).await {
         Ok(freq_fine) => {
             info!("IMU: configured (2000 dps, 16 g, 960 Hz, DRDY->INT1)");
@@ -60,7 +57,7 @@ async fn main(spawner: Spawner) {
         }
         Err(e) => {
             error!("IMU: configure failed: {}", e);
-            0 // nominal; nothing useful will run anyway
+            0 // nominal
         }
     };
     let period_us = common::period_us(freq_fine);
@@ -89,10 +86,16 @@ async fn main(spawner: Spawner) {
     }
 
     let mut baro = Bmp581::new(board.baro_spi);
-    match baro.init(&mut Delay, &Config::M2).await {
-        Ok(()) => info!("BARO: init success"),
-        Err(e) => error!("BARO: init failed: {}", Debug2Format(&e)),
-    }
+    let baro_ok = match baro.init(&mut Delay, &Config::M2).await {
+        Ok(()) => {
+            info!("BARO: init success");
+            true
+        }
+        Err(e) => {
+            error!("BARO: init failed: {}", Debug2Format(&e));
+            false
+        }
+    };
 
     match with_timeout(
         Duration::from_millis(60),
@@ -127,7 +130,7 @@ async fn main(spawner: Spawner) {
     // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);
     let high_spawner = EXECUTOR_HIGH.start(interrupt::UART4);
-    // SPI moves into the task: from here on only imu_task touches the IMU.
+
     high_spawner.spawn(unwrap!(imu::imu_task(
         board.imu_spi,
         board.imu_int1,
@@ -136,10 +139,13 @@ async fn main(spawner: Spawner) {
         period_us,
     )));
 
+    // P2
     interrupt::UART5.set_priority(Priority::P2);
     let med_spawner = EXECUTOR_MED.start(interrupt::UART5);
 
-    med_spawner.spawn(unwrap!(baro::baro_task(baro, board.baro_int)));
+    if baro_ok {
+        med_spawner.spawn(unwrap!(baro::baro_task(baro, board.baro_int)));
+    }
 
     loop {
         Timer::after_millis(500).await;

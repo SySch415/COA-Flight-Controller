@@ -15,7 +15,7 @@ use defmt::{Debug2Format, error, info, unwrap};
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
-use embassy_time::{Delay, Timer};
+use embassy_time::{Delay, Duration, Timer, with_timeout};
 use {defmt_rtt as _, panic_probe as _};
 
 use board::Board;
@@ -74,8 +74,8 @@ async fn main(spawner: Spawner) {
         Ok(s) => info!(
             "NOR: SR1 {=u8:#04x} SR2 {=u8:#04x} SR3 {=u8:#04x} busy {} unprotected {}",
             s.sr1,
-            s.sr2,
             s.sr3,
+            s.sr2,
             s.busy(),
             s.unprotected(),
         ),
@@ -87,10 +87,22 @@ async fn main(spawner: Spawner) {
         Ok(()) => info!("BARO: init success"),
         Err(e) => error!("BARO: init failed: {}", Debug2Format(&e)),
     }
-    board.baro_int.wait_for_rising_edge().await;
+    match with_timeout(
+        Duration::from_millis(60),
+        board.baro_int.wait_for_rising_edge(),
+    )
+    .await
+    {
+        Ok(()) => info!(""),
+        Err(e) => error!("BARO: interrupt timout {}", Debug2Format(&e)),
+    }
 
     match baro.read().await {
-        Ok(r) => info!("BARO: Pressure {} Temp {}", r.pressure_pa(), r.temp_c()),
+        Ok(r) => info!(
+            "BARO: Pressure {} Pa, Temp {} C",
+            r.pressure_pa(),
+            r.temp_c()
+        ),
         Err(e) => error!("BARO: pressure and temp read failed: {}", Debug2Format(&e)),
     }
 

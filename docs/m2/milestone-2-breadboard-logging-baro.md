@@ -12,10 +12,10 @@ There is no SD card, landing detection, GNSS, radio, or estimation yet.
 
 ## Hardware (in addition to Milestone 1)
 
-| Item      | Part                           | Approx. cost | Notes        |
-| --------- | ------------------------------ | ------------ | ------------ |
-| NOR flash | Adafruit 5643 (W25Q128JVSQ, 16 MB) | ~$5      | SPI only     |
-| Barometer | Adafruit 6407 (BMP581)         | ~$17         | Use SPI mode |
+| Item      | Part                               | Approx. cost | Notes        |
+| --------- | ---------------------------------- | ------------ | ------------ |
+| NOR flash | Adafruit 5643 (W25Q128JVSQ, 16 MB) | ~$5          | SPI only     |
+| Barometer | Adafruit 6407 (BMP581)             | ~$17         | Use SPI mode |
 
 Bus plan:
 

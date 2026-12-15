@@ -9,6 +9,7 @@ mod load;
 mod nor_test;
 mod stream;
 
+use common::bmp581::{Bmp581, Config};
 use common::w25q::W25q;
 use defmt::{Debug2Format, error, info, unwrap};
 use embassy_executor::{InterruptExecutor, Spawner};
@@ -80,6 +81,19 @@ async fn main(spawner: Spawner) {
         ),
         Err(e) => error!("NOR: status read failed: {}", Debug2Format(&e)),
     }
+
+    let mut baro = Bmp581::new(board.baro_spi);
+    match baro.init(&mut Delay, &Config::M2).await {
+        Ok(()) => info!("BARO: init success"),
+        Err(e) => error!("BARO: init failed: {}", Debug2Format(&e)),
+    }
+    board.baro_int.wait_for_rising_edge().await;
+
+    match baro.read().await {
+        Ok(r) => info!("BARO: Pressure {} Temp {}", r.pressure_pa(), r.temp_c()),
+        Err(e) => error!("BARO: pressure and temp read failed: {}", Debug2Format(&e)),
+    }
+
     #[cfg(feature = "nor-test")]
     nor_test::run(&mut nor).await;
 

@@ -48,14 +48,18 @@ pub fn clock_config() -> Config {
 
 // SPI1 DMA: TX = DMA2 stream 3, RX = DMA2 stream 2
 // SPI3 DMA: TX = DMA1 stream 5, RX = DMA1 stream 0
+// SPI4 DMA: TX = DMA2 stream 1, RX = DMA2 stream 0
 // USART3 TX DMA: DMA1 stream 3, request 4.
 // EXTI lines 10-15 share one interrupt; PF12 (IMU INT1) is line 12.
 bind_interrupts!(struct Irqs {
     DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
     DMA1_STREAM3 => dma::InterruptHandler<peripherals::DMA1_CH3>;
     DMA1_STREAM5 => dma::InterruptHandler<peripherals::DMA1_CH5>;
+    DMA2_STREAM0 => dma::InterruptHandler<peripherals::DMA2_CH0>;
+    DMA2_STREAM1 => dma::InterruptHandler<peripherals::DMA2_CH1>;
     DMA2_STREAM2 => dma::InterruptHandler<peripherals::DMA2_CH2>;
     DMA2_STREAM3 => dma::InterruptHandler<peripherals::DMA2_CH3>;
+    EXTI4 => exti::InterruptHandler<interrupt::typelevel::EXTI4>;
     EXTI15_10 => exti::InterruptHandler<interrupt::typelevel::EXTI15_10>;
 });
 
@@ -68,10 +72,15 @@ pub const IMU_SPI_HZ: u32 = 6_750_000;
 /// NOR SPI clock: 54 MHz / 8.
 pub const NOR_SPI_HZ: u32 = 6_750_000;
 
+/// Baro SPI clock: 108 MHz / 16.
+pub const BARO_SPI_HZ: u32 = 6_750_000;
+
 /// SPI1 bus + IMU chip select
 pub type ImuSpi = ExclusiveDevice<Spi<'static, Async, Master>, Output<'static>, Delay>;
 /// SPI3 bus + NOR chip select
 pub type NorSpi = ExclusiveDevice<Spi<'static, Async, Master>, Output<'static>, Delay>;
+/// SPI4 bus + baro chip select
+pub type BaroSpi = ExclusiveDevice<Spi<'static, Async, Master>, Output<'static>, Delay>;
 
 /// Configured board resources.
 pub struct Board {
@@ -81,8 +90,12 @@ pub struct Board {
     pub imu_spi: ImuSpi,
     /// W25Q128JV NOR flash on SPI3.
     pub nor_spi: NorSpi,
+    /// BMP581 on SPI4.
+    pub baro_spi: BaroSpi,
     /// IMU data-ready (INT1), rising edge per sample.
     pub imu_int1: ExtiInput<'static, Async>,
+    /// Baro data-ready, rising edge per sample.
+    pub baro_int: ExtiInput<'static, Async>,
     /// Analyzer marker: high while a sample read is in progress.
     pub t_read_start: Output<'static>,
     /// Analyzer marker: toggles each time a sample read finishes.
@@ -106,6 +119,11 @@ impl Board {
     /// | SPI3 MISO| PC11 | CN8-8 (D46)  |
     /// | SPI3 MOSI| PC12 | CN8-10 (D47) |
     /// | NOR CS   | PD2  | CN8-12 (D48) |
+    /// | SPI4 SCK | PE12 | CN10-26(D39) |
+    /// | SPI4 MISO| PE13 | CN10-10 (D3) |
+    /// | SPI4 MOSI| PE14 | CN10-28 (D38)|
+    /// | Baro CS  | PE11 | CN10-6 (D5)  |
+    /// | Baro INT | PE4  | CN9-16 (D57) |
     /// | T start  | PF13 | CN10-2 (D7)  |
     /// | T end    | PF14 | CN10-8 (D4)  |
     /// | VCP TX   | PD8  | ST-LINK (UM1974 Table 9, SB5 ON) |
@@ -156,8 +174,29 @@ impl Board {
         );
         let Ok(nor_spi) = ExclusiveDevice::new(spi3, nor_cs, Delay);
 
+        let baro_cs = Output::new(p.PE11, Level::High, Speed::VeryHigh);
+
+        let mut baro_cfg = spi::Config::default();
+        baro_cfg.mode = spi::MODE_3;
+        baro_cfg.frequency = Hertz(BARO_SPI_HZ);
+        baro_cfg.miso_pull = Pull::Up;
+        baro_cfg.gpio_speed = Speed::Medium;
+
+        let spi4 = Spi::new(
+            p.SPI4,     // peripheral
+            p.PE12,     // SCK
+            p.PE14,     // MOSI
+            p.PE13,     // MISO
+            p.DMA2_CH1, // TX DMA
+            p.DMA2_CH0, // RX DMA
+            Irqs,       // DMA IRQ bindings
+            baro_cfg,   // config
+        );
+        let Ok(baro_spi) = ExclusiveDevice::new(spi4, baro_cs, Delay);
+
         // INT1 is push-pull from the IMU; pull-down keeps it low if unwired.
         let imu_int1 = ExtiInput::new(p.PF12, p.EXTI12, Pull::Down, Irqs);
+        let baro_int = ExtiInput::new(p.PE4, p.EXTI4, Pull::Down, Irqs);
 
         let t_read_start = Output::new(p.PF13, Level::Low, Speed::VeryHigh);
         let t_read_end = Output::new(p.PF14, Level::Low, Speed::VeryHigh);
@@ -176,7 +215,9 @@ impl Board {
             led_status,
             imu_spi,
             nor_spi,
+            baro_spi,
             imu_int1,
+            baro_int,
             t_read_start,
             t_read_end,
             stream_tx,

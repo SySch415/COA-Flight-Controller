@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod baro;
 mod board;
 mod imu;
 #[cfg(feature = "load-test")]
@@ -9,43 +10,51 @@ mod load;
 mod nor_test;
 mod stream;
 
+use common::bmp581::{Bmp581, Config};
 use common::w25q::W25q;
 use defmt::{Debug2Format, error, info, unwrap};
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
-use embassy_time::{Delay, Timer};
+use embassy_time::{Delay, Duration, Timer, with_timeout};
 use {defmt_rtt as _, panic_probe as _};
 
 use board::Board;
 
-/// High-priority executor, driven by the otherwise unused UART4 interrupt.
 static EXECUTOR_HIGH: InterruptExecutor = InterruptExecutor::new();
+static EXECUTOR_MED: InterruptExecutor = InterruptExecutor::new();
 
-/// software triggered interrupt, since we prolly aren't using uart4 for COA.
 #[interrupt]
 unsafe fn UART4() {
     // SAFETY: only called from this interrupt, after EXECUTOR_HIGH.start().
     unsafe { EXECUTOR_HIGH.on_interrupt() }
 }
 
+#[interrupt]
+unsafe fn UART5() {
+    // SAFETY: only called from this interrupt, after EXECUTOR_MED.start().
+    unsafe { EXECUTOR_MED.on_interrupt() }
+}
+
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let p = embassy_stm32::init(board::clock_config());
 
-    // Cortex-M core peripherals. take() succeeds only once.
+    // move baro's extternal interrupt and dma streams to P2, lower than IMU P0
+    interrupt::EXTI4.set_priority(Priority::P2);
+    interrupt::DMA2_STREAM0.set_priority(Priority::P2);
+    interrupt::DMA2_STREAM1.set_priority(Priority::P2);
+
     let mut cp = cortex_m::Peripherals::take().unwrap();
-    // I-cache only. D-cache stays off until DMA buffers are cache-safe.
+    // I-cache only for now
     cp.SCB.enable_icache();
 
     let clocks = embassy_stm32::rcc::clocks(&p.RCC);
     info!("clocks: {}", clocks);
 
-    // Board takes ownership of all peripherals.
     let mut board = Board::new(p);
     info!("COA firmware up");
 
-    // match is an expression: each arm's last value becomes freq_fine.
     let freq_fine = match imu::configure(&mut board.imu_spi).await {
         Ok(freq_fine) => {
             info!("IMU: configured (2000 dps, 16 g, 960 Hz, DRDY->INT1)");
@@ -53,7 +62,7 @@ async fn main(spawner: Spawner) {
         }
         Err(e) => {
             error!("IMU: configure failed: {}", e);
-            0 // nominal; nothing useful will run anyway
+            0 // nominal
         }
     };
     let period_us = common::period_us(freq_fine);
@@ -73,33 +82,75 @@ async fn main(spawner: Spawner) {
         Ok(s) => info!(
             "NOR: SR1 {=u8:#04x} SR2 {=u8:#04x} SR3 {=u8:#04x} busy {} unprotected {}",
             s.sr1,
-            s.sr2,
             s.sr3,
+            s.sr2,
             s.busy(),
             s.unprotected(),
         ),
         Err(e) => error!("NOR: status read failed: {}", Debug2Format(&e)),
     }
+
+    let mut baro = Bmp581::new(board.baro_spi);
+    let baro_ok = match baro.init(&mut Delay, &Config::M2).await {
+        Ok(()) => {
+            info!("BARO: init success");
+            true
+        }
+        Err(e) => {
+            error!("BARO: init failed: {}", Debug2Format(&e));
+            false
+        }
+    };
+
+    match with_timeout(
+        Duration::from_millis(60),
+        board.baro_int.wait_for_rising_edge(),
+    )
+    .await
+    {
+        Ok(()) => info!(""),
+        Err(e) => error!("BARO: interrupt timout {}", Debug2Format(&e)),
+    }
+
+    match baro.read().await {
+        Ok(r) => info!(
+            "BARO: Pressure {} Pa, Temp {} C",
+            r.pressure_pa(),
+            r.temp_c()
+        ),
+        Err(e) => error!("BARO: pressure and temp read failed: {}", Debug2Format(&e)),
+    }
+
     #[cfg(feature = "nor-test")]
     nor_test::run(&mut nor).await;
 
     // Consumer first, so the channel is drained from the first sample.
     // Thread mode, same executor as main.
     spawner.spawn(unwrap!(stream::stream_task(board.stream_tx, freq_fine)));
+
+    // dummy cpu load
     #[cfg(feature = "load-test")]
     spawner.spawn(unwrap!(load::load_task()));
 
     // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);
-    let high = EXECUTOR_HIGH.start(interrupt::UART4);
-    // SPI moves into the task: from here on only imu_task touches the IMU.
-    high.spawn(unwrap!(imu::imu_task(
+    let high_spawner = EXECUTOR_HIGH.start(interrupt::UART4);
+
+    high_spawner.spawn(unwrap!(imu::imu_task(
         board.imu_spi,
         board.imu_int1,
         board.t_read_start,
         board.t_read_end,
         period_us,
     )));
+
+    // P2
+    interrupt::UART5.set_priority(Priority::P2);
+    let med_spawner = EXECUTOR_MED.start(interrupt::UART5);
+
+    if baro_ok {
+        med_spawner.spawn(unwrap!(baro::baro_task(baro, board.baro_int)));
+    }
 
     loop {
         Timer::after_millis(500).await;

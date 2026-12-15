@@ -2,6 +2,20 @@
 
 In progress.
 
+## Plan
+
+| Step | Work | Status |
+| ---- | ---- | ------ |
+| 1 | Log format, `common/src/log.rs` | Done |
+| 2 | BMP581 driver, `common/src/bmp581.rs` | Done (PR #6) |
+| 3a | NOR bring-up: JEDEC ID, status registers | Done |
+| 3b | NOR driver + erase/program/verify test (`nor-test`) | Done (PR #7) |
+| 4a | Baro bring-up on SPI4: init + one read at boot | Done (SPI mode 3 required) |
+| 4b | Baro task on P2 executor, DRDY + timestamp, rate measurement | In progress |
+| 5 | Logger task, baro/IMU channels, erase/start/stop/dump commands | |
+| 6 | Rust dump tool in `tools/` | |
+| 7 | Test runs: 10-min log, power cut, flash full, M1 timing under load | |
+
 ## Bring-up
 
 ### W25Q128JV (step 3a, 2026-12-13)

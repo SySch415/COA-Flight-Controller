@@ -3,6 +3,8 @@
 
 #![cfg_attr(not(test), no_std)] // applies no_std when build is not in test
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 pub mod bmp581;
 pub mod log;
 pub mod packet;
@@ -53,6 +55,40 @@ pub fn is_gap(dt_us: u32, period_us: u32) -> bool {
     2 * dt_us as u64 > 3 * period_us as u64
 }
 
+pub struct WakeStats {
+    pub gaps: AtomicU32,
+    pub dt_us_max: AtomicU32,
+    pub dt_us_min: AtomicU32,
+}
+
+impl Default for WakeStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeStats {
+    pub const fn new() -> Self {
+        Self {
+            gaps: AtomicU32::new(0),
+            dt_us_max: AtomicU32::new(0),
+            dt_us_min: AtomicU32::new(u32::MAX),
+        }
+    }
+
+    pub fn record(&self, prev_us: &mut Option<u64>, now_us: u64, period_us: u32) {
+        if let Some(prev) = *prev_us {
+            let dt_us = (now_us - prev) as u32;
+            self.dt_us_max.fetch_max(dt_us, Ordering::Relaxed);
+            self.dt_us_min.fetch_min(dt_us, Ordering::Relaxed);
+            if is_gap(dt_us, period_us) {
+                self.gaps.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        *prev_us = Some(now_us);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +112,48 @@ mod tests {
     #[test]
     fn one_missed_sample_is_a_gap() {
         assert!(is_gap(2116, 1058));
+    }
+
+    #[test]
+    fn first_wake_sets_prev_only() {
+        let w = WakeStats::new();
+        let mut prev = None;
+        w.record(&mut prev, 5000, 1000);
+        assert_eq!(prev, Some(5000));
+        assert_eq!(w.gaps.load(Ordering::Relaxed), 0);
+        assert_eq!(w.dt_us_max.load(Ordering::Relaxed), 0);
+        assert_eq!(w.dt_us_min.load(Ordering::Relaxed), u32::MAX);
+    }
+
+    #[test]
+    fn normal_wake_sets_min_max() {
+        let w = WakeStats::new();
+        let mut prev = Some(5000);
+        w.record(&mut prev, 6000, 1000);
+        assert_eq!(prev, Some(6000));
+        assert_eq!(w.gaps.load(Ordering::Relaxed), 0);
+        assert_eq!(w.dt_us_max.load(Ordering::Relaxed), 1000);
+        assert_eq!(w.dt_us_min.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn missed_wake_counts_gap() {
+        let w = WakeStats::new();
+        let mut prev = Some(0);
+        w.record(&mut prev, 2000, 1000);
+        assert_eq!(w.gaps.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn min_max_track_extremes() {
+        let w = WakeStats::new();
+        let mut prev = None;
+        for t in [0, 1000, 1900, 3100, 4100] {
+            w.record(&mut prev, t, 1000);
+        }
+        assert_eq!(w.dt_us_min.load(Ordering::Relaxed), 900);
+        assert_eq!(w.dt_us_max.load(Ordering::Relaxed), 1200);
+        assert_eq!(w.gaps.load(Ordering::Relaxed), 0);
     }
 
     fn s(seq: u32) -> ImuSample {

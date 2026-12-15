@@ -12,10 +12,10 @@ There is no SD card, landing detection, GNSS, radio, or estimation yet.
 
 ## Hardware (in addition to Milestone 1)
 
-| Item      | Part                           | Approx. cost | Notes        |
-| --------- | ------------------------------ | ------------ | ------------ |
-| NOR flash | Adafruit 5643 (W25Q128JVSQ, 16 MB) | ~$5      | SPI only     |
-| Barometer | Adafruit 6407 (BMP581)         | ~$17         | Use SPI mode |
+| Item      | Part                               | Approx. cost | Notes        |
+| --------- | ---------------------------------- | ------------ | ------------ |
+| NOR flash | Adafruit 5643 (W25Q128JVSQ, 16 MB) | ~$5          | SPI only     |
+| Barometer | Adafruit 6407 (BMP581)             | ~$17         | Use SPI mode |
 
 Bus plan:
 
@@ -99,8 +99,8 @@ The channels between tasks must be sized so that a worst-case page-program stall
 
 ## Deliverables
 
-- [ ] Log format spec + implementation in `common/`, with host unit tests
-- [ ] BMP581 Rust driver with host unit tests
+- [x] Log format spec + implementation in `common/`, with host unit tests
+- [x] BMP581 Rust driver with host unit tests
 - [ ] Logger + erase/start/stop/dump commands in firmware
 - [ ] Rust dump tool in `tools/`
 - [ ] 10-minute log + gap/CRC report

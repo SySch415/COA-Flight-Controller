@@ -20,7 +20,7 @@ use {defmt_rtt as _, panic_probe as _};
 
 use board::Board;
 
-/// High-priority executor, driven by the otherwise unused UART4 interrupt.
+/// driven by unused UART4 interrupt.
 static EXECUTOR_HIGH: InterruptExecutor = InterruptExecutor::new();
 
 /// software triggered interrupt, since we prolly aren't using uart4 for COA.
@@ -87,6 +87,7 @@ async fn main(spawner: Spawner) {
         Ok(()) => info!("BARO: init success"),
         Err(e) => error!("BARO: init failed: {}", Debug2Format(&e)),
     }
+
     match with_timeout(
         Duration::from_millis(60),
         board.baro_int.wait_for_rising_edge(),
@@ -112,14 +113,16 @@ async fn main(spawner: Spawner) {
     // Consumer first, so the channel is drained from the first sample.
     // Thread mode, same executor as main.
     spawner.spawn(unwrap!(stream::stream_task(board.stream_tx, freq_fine)));
+
+    // dummy cpu load
     #[cfg(feature = "load-test")]
     spawner.spawn(unwrap!(load::load_task()));
 
     // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);
-    let high = EXECUTOR_HIGH.start(interrupt::UART4);
+    let high_spawner = EXECUTOR_HIGH.start(interrupt::UART4);
     // SPI moves into the task: from here on only imu_task touches the IMU.
-    high.spawn(unwrap!(imu::imu_task(
+    high_spawner.spawn(unwrap!(imu::imu_task(
         board.imu_spi,
         board.imu_int1,
         board.t_read_start,

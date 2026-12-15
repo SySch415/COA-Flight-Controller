@@ -120,7 +120,7 @@ impl Board {
     /// | SPI3 MOSI| PC12 | CN8-10 (D47) |
     /// | NOR CS   | PD2  | CN8-12 (D48) |
     /// | SPI4 SCK | PE12 | CN10-26(D39) |
-    /// | SPI4 MISO| PE13 | CN10-10 (D13)|
+    /// | SPI4 MISO| PE13 | CN10-10 (D3) |
     /// | SPI4 MOSI| PE14 | CN10-28 (D38)|
     /// | Baro CS  | PE11 | CN10-6 (D5)  |
     /// | Baro INT | PE4  | CN9-16 (D57) |
@@ -177,7 +177,7 @@ impl Board {
         let baro_cs = Output::new(p.PE11, Level::High, Speed::VeryHigh);
 
         let mut baro_cfg = spi::Config::default();
-        baro_cfg.mode = spi::MODE_0;
+        baro_cfg.mode = spi::MODE_3;
         baro_cfg.frequency = Hertz(BARO_SPI_HZ);
         baro_cfg.miso_pull = Pull::Up;
         baro_cfg.gpio_speed = Speed::Medium;

@@ -99,8 +99,8 @@ The channels between tasks must be sized so that a worst-case page-program stall
 
 ## Deliverables
 
-- [ ] Log format spec + implementation in `common/`, with host unit tests
-- [ ] BMP581 Rust driver with host unit tests
+- [x] Log format spec + implementation in `common/`, with host unit tests
+- [x] BMP581 Rust driver with host unit tests
 - [ ] Logger + erase/start/stop/dump commands in firmware
 - [ ] Rust dump tool in `tools/`
 - [ ] 10-minute log + gap/CRC report

@@ -40,6 +40,11 @@ unsafe fn UART5() {
 async fn main(spawner: Spawner) {
     let p = embassy_stm32::init(board::clock_config());
 
+    // move baro's extternal interrupt and dma streams to P2, lower than IMU P0
+    interrupt::EXTI4.set_priority(Priority::P2);
+    interrupt::DMA2_STREAM0.set_priority(Priority::P2);
+    interrupt::DMA2_STREAM1.set_priority(Priority::P2);
+
     let mut cp = cortex_m::Peripherals::take().unwrap();
     // I-cache only for now
     cp.SCB.enable_icache();

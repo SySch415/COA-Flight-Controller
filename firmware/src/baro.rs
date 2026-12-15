@@ -6,7 +6,7 @@ use common::WakeStats;
 use common::bmp581::Bmp581;
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::mode::Async;
-use embassy_time::{Duration, Instant, with_timeout};
+use embassy_time::{Duration, Instant, with_deadline};
 
 use crate::board::BaroSpi;
 
@@ -14,8 +14,6 @@ use crate::board::BaroSpi;
 const PERIOD_US: u32 = 19_978;
 /// 3 periods; ODR is only ±10 %.
 const INT_TIMEOUT: Duration = Duration::from_millis(60);
-/// 7-byte read is ~10 µs at 6.75 MHz.
-const READ_TIMEOUT: Duration = Duration::from_millis(2);
 
 pub static INT_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 /// Failed or timed-out reads.
@@ -26,21 +24,25 @@ pub static WAKE: WakeStats = WakeStats::new();
 #[embassy_executor::task]
 pub async fn baro_task(mut baro: Bmp581<BaroSpi>, mut int: ExtiInput<'static, Async>) {
     let mut prev_wake: Option<u64> = None;
+    let mut deadline = Instant::now() + INT_TIMEOUT;
 
     loop {
-        if with_timeout(INT_TIMEOUT, int.wait_for_rising_edge())
+        if with_deadline(deadline, int.wait_for_rising_edge())
             .await
             .is_err()
         {
             INT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            deadline += INT_TIMEOUT;
             continue;
         }
         let t_wake = Instant::now();
 
+        deadline = t_wake + INT_TIMEOUT;
+
         WAKE.record(&mut prev_wake, t_wake.as_micros(), PERIOD_US);
 
-        match with_timeout(READ_TIMEOUT, baro.read()).await {
-            Ok(Ok(_raw)) => {} // logger channel in step 5
+        match with_deadline(deadline, baro.read()).await {
+            Ok(Ok(_raw)) => {}
             _ => {
                 READ_ERRORS.fetch_add(1, Ordering::Relaxed);
             }

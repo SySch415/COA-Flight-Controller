@@ -44,11 +44,11 @@ fn status(freq_fine: i8) -> Status {
         int1_edges: imu::INT1_EDGES.load(Ordering::Relaxed),
         int1_timeouts: imu::INT1_TIMEOUTS.load(Ordering::Relaxed),
         read_errors: imu::READ_ERRORS.load(Ordering::Relaxed),
-        gaps: imu::GAPS.load(Ordering::Relaxed),
+        gaps: imu::WAKE.gaps.load(Ordering::Relaxed),
         drops: DROPS.load(Ordering::Relaxed),
         tx_errors: TX_ERRORS.load(Ordering::Relaxed),
         read_us_max: imu::READ_US_MAX.swap(0, Ordering::Relaxed),
-        dt_us_max: imu::DT_US_MAX.swap(0, Ordering::Relaxed),
+        dt_us_max: imu::WAKE.dt_us_max.swap(0, Ordering::Relaxed),
         freq_fine,
     }
 }

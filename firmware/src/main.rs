@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 
+mod baro;
 mod board;
 mod imu;
 #[cfg(feature = "load-test")]
@@ -20,14 +21,19 @@ use {defmt_rtt as _, panic_probe as _};
 
 use board::Board;
 
-/// driven by unused UART4 interrupt.
 static EXECUTOR_HIGH: InterruptExecutor = InterruptExecutor::new();
+static EXECUTOR_MED: InterruptExecutor = InterruptExecutor::new();
 
-/// software triggered interrupt, since we prolly aren't using uart4 for COA.
 #[interrupt]
 unsafe fn UART4() {
     // SAFETY: only called from this interrupt, after EXECUTOR_HIGH.start().
     unsafe { EXECUTOR_HIGH.on_interrupt() }
+}
+
+#[interrupt]
+unsafe fn UART5() {
+    // SAFETY: only called from this interrupt, after EXECUTOR_MED.start().
+    unsafe { EXECUTOR_MED.on_interrupt() }
 }
 
 #[embassy_executor::main]
@@ -129,6 +135,11 @@ async fn main(spawner: Spawner) {
         board.t_read_end,
         period_us,
     )));
+
+    interrupt::UART5.set_priority(Priority::P2);
+    let med_spawner = EXECUTOR_MED.start(interrupt::UART5);
+
+    med_spawner.spawn(unwrap!(baro::baro_task(baro, board.baro_int)));
 
     loop {
         Timer::after_millis(500).await;

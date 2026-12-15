@@ -2,6 +2,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use common::WakeStats;
 use common::bmp581::Bmp581;
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::mode::Async;
@@ -19,15 +20,12 @@ const READ_TIMEOUT: Duration = Duration::from_millis(2);
 pub static INT_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 /// Failed or timed-out reads.
 pub static READ_ERRORS: AtomicU32 = AtomicU32::new(0);
-/// Wakes more than 1.5 periods apart.
-pub static GAPS: AtomicU32 = AtomicU32::new(0);
-/// µs between wakes.
-pub static DT_US_MAX: AtomicU32 = AtomicU32::new(0);
-pub static DT_US_MIN: AtomicU32 = AtomicU32::new(u32::MAX);
+
+pub static WAKE: WakeStats = WakeStats::new();
 
 #[embassy_executor::task]
 pub async fn baro_task(mut baro: Bmp581<BaroSpi>, mut int: ExtiInput<'static, Async>) {
-    let mut prev_wake: Option<Instant> = None;
+    let mut prev_wake: Option<u64> = None;
 
     loop {
         if with_timeout(INT_TIMEOUT, int.wait_for_rising_edge())
@@ -39,15 +37,7 @@ pub async fn baro_task(mut baro: Bmp581<BaroSpi>, mut int: ExtiInput<'static, As
         }
         let t_wake = Instant::now();
 
-        if let Some(prev) = prev_wake {
-            let dt_us = (t_wake - prev).as_micros() as u32;
-            DT_US_MAX.fetch_max(dt_us, Ordering::Relaxed);
-            DT_US_MIN.fetch_min(dt_us, Ordering::Relaxed);
-            if common::is_gap(dt_us, PERIOD_US) {
-                GAPS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        prev_wake = Some(t_wake);
+        WAKE.record(&mut prev_wake, t_wake.as_micros(), PERIOD_US);
 
         match with_timeout(READ_TIMEOUT, baro.read()).await {
             Ok(Ok(_raw)) => {} // logger channel in step 5

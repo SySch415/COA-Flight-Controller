@@ -119,11 +119,11 @@ impl Board {
     /// | SPI3 MISO| PC11 | CN8-8 (D46)  |
     /// | SPI3 MOSI| PC12 | CN8-10 (D47) |
     /// | NOR CS   | PD2  | CN8-12 (D48) |
-    /// | SPI4 SCK | PE12 |              |
-    /// | SPI4 MISO| PE13 |              |
-    /// | SPI4 MOSI| PE14 |              |
-    /// | Baro CS  | PE11 |              |
-    /// | Baro INT | PE4  |              |
+    /// | SPI4 SCK | PE12 | CN10-26(D39) |
+    /// | SPI4 MISO| PE13 | CN10-10 (D13)|
+    /// | SPI4 MOSI| PE14 | CN10-28 (D38)|
+    /// | Baro CS  | PE11 | CN10-6 (D5)  |
+    /// | Baro INT | PE4  | CN9-16 (D57) |
     /// | T start  | PF13 | CN10-2 (D7)  |
     /// | T end    | PF14 | CN10-8 (D4)  |
     /// | VCP TX   | PD8  | ST-LINK (UM1974 Table 9, SB5 ON) |

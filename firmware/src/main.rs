@@ -9,6 +9,8 @@ mod load;
 #[cfg(feature = "nor-test")]
 mod nor_test;
 mod stream;
+#[cfg(feature = "timer-load")]
+mod timer_load;
 
 use common::bmp581::{Bmp581, Config};
 use common::w25q::W25q;
@@ -131,6 +133,12 @@ async fn main(spawner: Spawner) {
     // dummy cpu load
     #[cfg(feature = "load-test")]
     spawner.spawn(unwrap!(load::load_task()));
+
+    #[cfg(feature = "timer-load")]
+    spawner.spawn(unwrap!(timer_load::timer_load_task(
+        board.t_alarm,
+        period_us
+    )));
 
     // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);

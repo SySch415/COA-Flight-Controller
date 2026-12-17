@@ -46,6 +46,8 @@ load-test = ["dep:embassy-futures"]
 
 nor-test = []
 
+timer-load = []
+
 [profile.dev]
 opt-level = "s" # optimized debug
 debug = 2

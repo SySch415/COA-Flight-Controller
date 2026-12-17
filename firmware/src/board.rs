@@ -100,6 +100,9 @@ pub struct Board {
     pub t_read_start: Output<'static>,
     /// Analyzer marker: toggles each time a sample read finishes.
     pub t_read_end: Output<'static>,
+    /// Analyzer marker: toggles on each `timer-load` alarm.
+    #[cfg(feature = "timer-load")]
+    pub t_alarm: Output<'static>,
     /// Sample stream to the PC: USART3 TX -> ST-LINK virtual COM port.
     pub stream_tx: UartTx<'static, Async>,
 }
@@ -126,6 +129,7 @@ impl Board {
     /// | Baro INT | PE4  | CN9-16 (D57) |
     /// | T start  | PF13 | CN10-2 (D7)  |
     /// | T end    | PF14 | CN10-8 (D4)  |
+    /// | T alarm  | PF15 | CN10-12 (D2) |
     /// | VCP TX   | PD8  | ST-LINK (UM1974 Table 9, SB5 ON) |
     pub fn new(p: Peripherals) -> Self {
         let led_status = Output::new(p.PB0, Level::Low, Speed::Low);
@@ -200,6 +204,8 @@ impl Board {
 
         let t_read_start = Output::new(p.PF13, Level::Low, Speed::VeryHigh);
         let t_read_end = Output::new(p.PF14, Level::Low, Speed::VeryHigh);
+        #[cfg(feature = "timer-load")]
+        let t_alarm = Output::new(p.PF15, Level::Low, Speed::VeryHigh);
 
         let mut uart_cfg = usart::Config::default(); // 8N1
         uart_cfg.baudrate = STREAM_BAUD;
@@ -220,6 +226,8 @@ impl Board {
             baro_int,
             t_read_start,
             t_read_end,
+            #[cfg(feature = "timer-load")]
+            t_alarm,
             stream_tx,
         }
     }

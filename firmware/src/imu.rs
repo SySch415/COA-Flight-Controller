@@ -30,6 +30,10 @@ pub static INT1_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
 pub static WAKE: WakeStats = WakeStats::new();
 
+/// Phase reference for `timer-load`.
+#[cfg(feature = "timer-load")]
+pub static LAST_WAKE_US: AtomicU32 = AtomicU32::new(0);
+
 #[derive(Debug, defmt::Format)]
 pub enum ImuError {
     /// SPI error.
@@ -212,6 +216,8 @@ pub async fn imu_task(
         READ_US_MAX.fetch_max(read_us, Ordering::Relaxed);
 
         WAKE.record(&mut prev_wake, t_wake.as_micros(), period_us);
+        #[cfg(feature = "timer-load")]
+        LAST_WAKE_US.store(t_wake.as_micros() as u32, Ordering::Relaxed);
 
         // failed read leaves a gap
         seq = seq.wrapping_add(1);

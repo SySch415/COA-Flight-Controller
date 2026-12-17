@@ -4,17 +4,17 @@ In progress.
 
 ## Plan
 
-| Step | Work | Status |
-| ---- | ---- | ------ |
-| 1 | Log format, `common/src/log.rs` | Done |
-| 2 | BMP581 driver, `common/src/bmp581.rs` | Done (PR #6) |
-| 3a | NOR bring-up: JEDEC ID, status registers | Done |
-| 3b | NOR driver + erase/program/verify test (`nor-test`) | Done (PR #7) |
-| 4a | Baro bring-up on SPI4: init + one read at boot | Done (SPI mode 3 required) |
-| 4b | Baro task on P2 executor, DRDY + timestamp, rate measurement | In progress |
-| 5 | Logger task, baro/IMU channels, erase/start/stop/dump commands | |
-| 6 | Rust dump tool in `tools/` | |
-| 7 | Test runs: 10-min log, power cut, flash full, M1 timing under load | |
+| Step | Work                                                               | Status                     |
+| ---- | ------------------------------------------------------------------ | -------------------------- |
+| 1    | Log format, `common/src/log.rs`                                    | Done                       |
+| 2    | BMP581 driver, `common/src/bmp581.rs`                              | Done (PR #6)               |
+| 3a   | NOR bring-up: JEDEC ID, status registers                           | Done                       |
+| 3b   | NOR driver + erase/program/verify test (`nor-test`)                | Done (PR #7)               |
+| 4a   | Baro bring-up on SPI4: init + one read at boot                     | Done (SPI mode 3 required) |
+| 4b   | Baro task on P2 executor, DRDY + timestamp, rate measurement       | Done                       |
+| 5    | Logger task, baro/IMU channels, erase/start/stop/dump commands     |                            |
+| 6    | Rust dump tool in `tools/`                                         |                            |
+| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load |                            |
 
 ## Bring-up
 
@@ -42,7 +42,47 @@ QE = 1 is factory-fixed on IQ parts: /WP and /HOLD act as IO2/IO3, so write-prot
 | Blank check  | PASS    |       |                            |
 | Verify       | PASS    |       |                            |
 
+### BMP581 (step 4a, 2026-12-14)
+
+SPI4 (PE12/13/14, CS PE11, INT PE4) at 6.75 MHz. Init passes (confirms R/W bit = 1 for read, INT_STATUS = POR after soft reset); 97,315 Pa at boot.
+
+Needs **SPI mode 3**. Embassy async SPI leaves SPE = 0 between transfers, so SCK is undriven; the breakout pull-up holds it high (IDR bit 12 = 1 with the MCU pull-down on). The BMP581 picks mode 0/3 from SCK at CS fall, so with mode 0 configured it chose mode 3 and never drove MISO: `ChipId(0xFF)`.
+
+### BMP581 task (step 4b, 2026-12-15)
+
+`baro_task` on the P2 executor (UART5), spawned only if init passes. Analyzer, 60 s captures, D4 = baro INT, D3 = baro CS, D6 = IMU INT1, D7 = PF13.
+
+| Baro          | Result                                                         |
+| ------------- | -------------------------------------------------------------- |
+| Rate          | 50.14 Hz (period 19,937–19,947 µs), no gaps (criterion 8 rate) |
+| INT pulse     | 128.6 µs                                                       |
+| INT → CS fall | median 4.71 µs, p99 17.08 µs, max 23.04 µs (IMU preemption)    |
+| CS low (read) | ~6–10 µs                                                       |
+
+IMU regression (slow wake = INT1 → read start > 4 µs):
+
+| Build                                | Slow wakes | Wake latency | Jitter p-p | INT1 → read end max |
+| ------------------------------------ | ---------- | ------------ | ---------- | ------------------- |
+| M1                                   | —          | 2.3–3.5 µs   | 1.75 µs    | 36.29 µs            |
+| Baro off, 61 s                       | 0          | 1.12–3.67 µs | 2.46 µs    | 36.21 µs            |
+| Baro on, all baro IRQs at P0, 11.7 s | 11         | 2.25–5.50 µs | 5.21 µs    | 37.79 µs            |
+| Baro IRQs at P2, 60.5 s              | 7          | 2.21–5.67 µs | 6.08 µs    | 38.50 µs            |
+| + one deadline per loop, 61 s        | 5          | 2.12–5.67 µs | 6.21 µs    | 38.58 µs            |
+
+All M1 criteria still pass (criterion 1). Causes, found by binning slow wakes by time since the last baro INT:
+
+1. **Same-priority IRQs.** Baro EXTI4 and DMA2 S0/S1 defaulted to P0, same as the IMU EXTI; slow wakes clustered 16–20 µs after baro INT (end of read). Fixed: those IRQs at P2.
+2. **Stale timer alarms.** Every embassy-time deadline fires its alarm even after the future is dropped, and the time-driver ISR (TIM12) and `schedule_wake` run in a critical section that masks all IRQs. The 2 ms read timeout gave a cluster ~2 ms after baro INT. Reduced: one `with_deadline` per loop shared by the INT wait and the read. Confirmed by changing `INT_TIMEOUT` 60 → 70 ms: the cluster moved from ~175 µs to ~10,180 µs after baro INT, as predicted (deadline minus 3 baro periods).
+
+Residual (accepted for M2): ~5 slow wakes/min, +1–2 µs, from the 60 ms deadline alarm landing within ~2 µs before INT1. Plus ~1–2 per capture outside any cluster, unexplained. The IMU's own 5 ms timeout alarms are phase-locked to INT1 (~254 µs before an edge) and never collide.
+
 ## Carry forward
 
 - **PCB:** W25Q128JV output drive is 25 % (SR3 DRV1:DRV0 = 11, IQ factory default, DS). Fine at 6.75 MHz on the breadboard. If SPI3 runs faster on the PCB, check MISO edges on a scope; raise drive with a volatile SR3 write at boot only if needed.
 - **PCB:** F722RE has no SPI4. Baro moves from SPI4 (breadboard) to SPI2, with the stream UART off USART3. See bus allocation in `docs/measurement-requirements-and-components.md`. Only `board.rs` changes.
+- **PCB:** BMP581 SPI mode 3 if SCK has a pull-up (see 4a).
+- **IMU wake-latency budget:** set a budget (e.g. wake < 10 µs, < 1 slow wake/s over 4 µs) and re-run the IMU regression capture + slow-wake binning at every milestone exit and whenever a task is added.
+- **Timeouts and critical sections:** every deadline in a task not phase-locked to the IMU adds a random-phase alarm that masks all IRQs. Collision rate grows with alarms/s, and the masked time grows with timer-queue length. `CriticalSectionRawMutex` channels mask too. Keep deadlines per loop minimal (step 5 logger/commands) and re-measure.
+- **Low-priority supervisor (revisit):** non-IMU tasks wait without per-wait timeouts; a low-priority task checks their progress (e.g. `WAKE` counters) and flags stalls. Removes their timer alarms entirely; needs a decision on how it fits the every-wait-has-a-timeout rule.
+- **IMU hardware timestamps:** capture INT1 with a timer input-capture channel so sample timestamps don't depend on software wake latency. PCB: route INT1 to an input-capture-capable pin.
+- **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.

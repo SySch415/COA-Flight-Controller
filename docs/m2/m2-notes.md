@@ -2,24 +2,20 @@
 
 In progress.
 
-<<<<<<< Updated upstream
 ## Plan
 
-| Step | Work | Status |
-| ---- | ---- | ------ |
-| 1 | Log format, `common/src/log.rs` | Done |
-| 2 | BMP581 driver, `common/src/bmp581.rs` | Done (PR #6) |
-| 3a | NOR bring-up: JEDEC ID, status registers | Done |
-| 3b | NOR driver + erase/program/verify test (`nor-test`) | Done (PR #7) |
-| 4a | Baro bring-up on SPI4: init + one read at boot | Done (SPI mode 3 required) |
-| 4b | Baro task on P2 executor, DRDY + timestamp, rate measurement | In progress |
-| 5 | Logger task, baro/IMU channels, erase/start/stop/dump commands | |
-| 6 | Rust dump tool in `tools/` | |
-| 7 | Test runs: 10-min log, power cut, flash full, M1 timing under load | |
+| Step | Work                                                               | Status                     |
+| ---- | ------------------------------------------------------------------ | -------------------------- |
+| 1    | Log format, `common/src/log.rs`                                    | Done                       |
+| 2    | BMP581 driver, `common/src/bmp581.rs`                              | Done (PR #6)               |
+| 3a   | NOR bring-up: JEDEC ID, status registers                           | Done                       |
+| 3b   | NOR driver + erase/program/verify test (`nor-test`)                | Done (PR #7)               |
+| 4a   | Baro bring-up on SPI4: init + one read at boot                     | Done (SPI mode 3 required) |
+| 4b   | Baro task on P2 executor, DRDY + timestamp, rate measurement       | In progress                |
+| 5    | Logger task, baro/IMU channels, erase/start/stop/dump commands     |                            |
+| 6    | Rust dump tool in `tools/`                                         |                            |
+| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load |                            |
 
-=======
-<<<<<<< Updated upstream
-=======
 ## Plan
 
 | Step | Work                                                               | Status                     |
@@ -34,8 +30,6 @@ In progress.
 | 6    | Rust dump tool in `tools/`                                         |                            |
 | 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load |                            |
 
->>>>>>> Stashed changes
->>>>>>> Stashed changes
 ## Bring-up
 
 ### W25Q128JV (step 3a, 2026-12-13)
@@ -96,13 +90,35 @@ All M1 criteria still pass (criterion 1). Causes, found by binning slow wakes by
 
 Residual (accepted for M2): ~5 slow wakes/min, +1–2 µs, from the 60 ms deadline alarm landing within ~2 µs before INT1. Plus ~1–2 per capture outside any cluster, unexplained. The IMU's own 5 ms timeout alarms are phase-locked to INT1 (~254 µs before an edge) and never collide.
 
+### Timer-alarm load (step 5a, 2026-12-17)
+
+What embassy-time alarms cost the IMU wake, before the logger adds its own. `--features timer-load`: a thread-executor task arms 200 µs alarms and toggles PF15 (D5) on each. Free-running: `Timer::after_micros`, drifting against INT1. Phase-locked: `Timer::at`, only between 100 µs after an IMU wake and 100 µs before the next INT1. Baro task running. ~60 s captures, `vcd_timing.py --offset D5 --offset-edge both --max-latency 4.0`.
+
+| Run                          | Slow wakes > 4 µs | Wake latency | Jitter p-p | INT1 → read end max |
+| ---------------------------- | ----------------- | ------------ | ---------- | ------------------- |
+| 4b final (no load)           | 5 / 61 s          | 2.12–5.67 µs | 6.21 µs    | 38.58 µs            |
+| Phase-locked, ~4.7k alarms/s | 12 / 62.3 s       | 2.21–6.54 µs | 6.62 µs    | 38.71 µs            |
+| Free-running, ~4.9k alarms/s | 76 / 61.7 s       | 2.12–6.29 µs | 7.04 µs    | 39.25 µs            |
+
+Free-running slow wakes by time since the last PF15 toggle:
+
+| Since toggle | Slow / all wakes | Cause                                                                 |
+| ------------ | ---------------- | --------------------------------------------------------------------- |
+| 0–10 µs      | 36 / 4,688       | INT1 lands while the task re-arms (`schedule_wake` critical section)  |
+| 190–210 µs   | 29 / 3,845       | INT1 lands as the next alarm fires (time-driver ISR critical section) |
+| other        | 11 / ~50,000     |                                                                       |
+
+Each alarm has two collision windows: arming and firing. Count scales with alarms that drift against INT1; the max doesn't (~6.5 µs in both runs, one critical section). All M1 limits pass (jitter < 20 µs, INT1 → read end < 200 µs).
+
+Open: phase-locked had 3 of its 12 slow wakes (incl. the 6.54 µs max) among 34 wakes where the last toggle came ~30 µs late (120–130 µs before INT1). Cause unknown; one run.
+
 ## Carry forward
 
 - **PCB:** W25Q128JV output drive is 25 % (SR3 DRV1:DRV0 = 11, IQ factory default, DS). Fine at 6.75 MHz on the breadboard. If SPI3 runs faster on the PCB, check MISO edges on a scope; raise drive with a volatile SR3 write at boot only if needed.
 - **PCB:** F722RE has no SPI4. Baro moves from SPI4 (breadboard) to SPI2, with the stream UART off USART3. See bus allocation in `docs/measurement-requirements-and-components.md`. Only `board.rs` changes.
 - **PCB:** BMP581 SPI mode 3 if SCK has a pull-up (see 4a).
 - **IMU wake-latency budget:** set a budget (e.g. wake < 10 µs, < 1 slow wake/s over 4 µs) and re-run the IMU regression capture + slow-wake binning at every milestone exit and whenever a task is added.
-- **Timeouts and critical sections:** every deadline in a task not phase-locked to the IMU adds a random-phase alarm that masks all IRQs. Collision rate grows with alarms/s, and the masked time grows with timer-queue length. `CriticalSectionRawMutex` channels mask too. Keep deadlines per loop minimal (step 5 logger/commands) and re-measure.
-- **Low-priority supervisor (revisit):** non-IMU tasks wait without per-wait timeouts; a low-priority task checks their progress (e.g. `WAKE` counters) and flags stalls. Removes their timer alarms entirely; needs a decision on how it fits the every-wait-has-a-timeout rule.
+- **Timeouts and critical sections:** every deadline in a task not phase-locked to the IMU adds a random-phase alarm that masks all IRQs. Collision rate grows with alarms/s, and the masked time grows with timer-queue length. `CriticalSectionRawMutex` channels mask too. Keep deadlines per loop minimal (step 5 logger/commands) and re-measure. Measured in step 5a: free-running 200 µs alarms give ~6× the slow wakes of phase-locked ones at the same rate, same max. Logger: poll NOR status on IMU sample arrival and check deadlines against `Instant::now()`, not a `Timer` poll loop.
+- **Low-priority supervisor (revisit):** non-IMU tasks wait without per-wait timeouts; a low-priority task checks their progress (e.g. `WAKE` counters) and flags stalls. Removes their timer alarms entirely; needs a decision on how it fits the every-wait-has-a-timeout rule. Step 5a: it would cut slow-wake count, not the max (only BASEPRI does that), so it's a structure decision, not a timing need.
 - **IMU hardware timestamps:** capture INT1 with a timer input-capture channel so sample timestamps don't depend on software wake latency. PCB: route INT1 to an input-capture-capable pin.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.

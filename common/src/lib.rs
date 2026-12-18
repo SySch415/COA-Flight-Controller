@@ -100,6 +100,48 @@ impl WakeStats {
     }
 }
 
+/// Per-channel counters. Producer: `record_send`; consumer: `record_recv`.
+pub struct QueueStats {
+    /// Samples lost to a full channel.
+    pub drops: AtomicU32,
+    /// Most samples queued at once.
+    pub hwm: AtomicU32,
+    /// Samples missing in the received seq.
+    pub gaps: AtomicU32,
+}
+
+impl Default for QueueStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QueueStats {
+    pub const fn new() -> Self {
+        Self {
+            drops: AtomicU32::new(0),
+            hwm: AtomicU32::new(0),
+            gaps: AtomicU32::new(0),
+        }
+    }
+
+    /// `len`: channel length right after the send.
+    pub fn record_send(&self, sent: bool, len: usize) {
+        if sent {
+            self.hwm.fetch_max(len as u32, Ordering::Relaxed);
+        } else {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_recv<T: Sequenced + Copy>(&self, prev: &mut Option<T>, sample: &T) {
+        if let Some(p) = prev {
+            self.gaps.fetch_add(sample.gap_since(p), Ordering::Relaxed);
+        }
+        *prev = Some(*sample);
+    }
+}
+
 pub trait Sequenced {
     fn seq(&self) -> u32;
 
@@ -195,5 +237,61 @@ mod tests {
             seq,
             ..Default::default()
         });
+    }
+
+    fn load(a: &AtomicU32) -> u32 {
+        a.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn send_tracks_high_water_mark() {
+        let q = QueueStats::new();
+        q.record_send(true, 3);
+        q.record_send(true, 7);
+        q.record_send(true, 2);
+        assert_eq!(load(&q.hwm), 7);
+        assert_eq!(load(&q.drops), 0);
+    }
+
+    #[test]
+    fn failed_send_counts_drop_not_hwm() {
+        let q = QueueStats::new();
+        q.record_send(true, 4);
+        q.record_send(false, 64);
+        q.record_send(false, 64);
+        assert_eq!(load(&q.drops), 2);
+        assert_eq!(load(&q.hwm), 4);
+    }
+
+    #[test]
+    fn recv_counts_missing_samples() {
+        let q = QueueStats::new();
+        let mut prev = None;
+        for seq in [5, 6, 9, 10] {
+            q.record_recv(
+                &mut prev,
+                &BaroSample {
+                    seq,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(load(&q.gaps), 2);
+        assert_eq!(prev.map(|s| s.seq), Some(10));
+    }
+
+    #[test]
+    fn first_recv_sets_prev_only() {
+        let q = QueueStats::new();
+        let mut prev = None;
+        q.record_recv(
+            &mut prev,
+            &ImuSample {
+                seq: 1000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(load(&q.gaps), 0);
+        assert!(prev.is_some());
     }
 }

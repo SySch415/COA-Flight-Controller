@@ -6,6 +6,7 @@ mod board;
 mod imu;
 #[cfg(feature = "load-test")]
 mod load;
+mod logger;
 #[cfg(feature = "nor-test")]
 mod nor_test;
 mod stream;
@@ -129,6 +130,7 @@ async fn main(spawner: Spawner) {
     // Consumer first, so the channel is drained from the first sample.
     // Thread mode, same executor as main.
     spawner.spawn(unwrap!(stream::stream_task(board.stream_tx, freq_fine)));
+    spawner.spawn(unwrap!(logger::logger_task()));
 
     // dummy cpu load
     #[cfg(feature = "load-test")]

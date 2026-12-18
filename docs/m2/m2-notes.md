@@ -15,7 +15,7 @@ In progress.
 | 5a   | `BaroSample`, `QueueStats`; IMU (64) and baro (8) channels in `logger.rs`; IMU tap + baro send; drain task counting seq gaps            | In progress (alarm test done) |
 | 5b   | Logger: records → page buffer → NOR page program; end-of-log scan at boot; flash-full stop; NOR polled on IMU arrivals, no `Timer` loop |                               |
 | 5c   | Commands on USART3 RX: erase / start / stop / dump; logging stopped after any reset                                                     |                               |
-| 5d   | Runtime counters (drops, high-water marks, seq gaps) out to the host: UART status frame or probe-rs (open)                              |                               |
+| 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) |                               |
 | 6    | Rust dump tool in `tools/`                                                                                                              |                               |
 | 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                      |                               |
 

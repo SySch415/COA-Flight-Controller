@@ -12,7 +12,7 @@ use lsm::prelude::*;
 use lsm6dsv320x_rs::asynchronous as lsm;
 
 use crate::board::ImuSpi;
-use crate::stream;
+use crate::{logger, stream};
 
 /// Max time for one read (normally ~30 µs).
 const READ_TIMEOUT: Duration = Duration::from_millis(5);
@@ -235,6 +235,7 @@ pub async fn imu_task(
                 if stream::SAMPLES.try_send(sample).is_err() {
                     stream::DROPS.fetch_add(1, Ordering::Relaxed);
                 }
+                logger::try_push(&logger::IMU, &logger::IMU_STATS, sample);
             }
             Err(_) => {
                 READ_ERRORS.fetch_add(1, Ordering::Relaxed);

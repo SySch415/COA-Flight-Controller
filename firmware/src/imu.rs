@@ -235,7 +235,7 @@ pub async fn imu_task(
                 if stream::SAMPLES.try_send(sample).is_err() {
                     stream::DROPS.fetch_add(1, Ordering::Relaxed);
                 }
-                logger::try_push(&logger::IMU, &logger::IMU_STATS, sample);
+                logger::IMU.try_push(sample);
             }
             Err(_) => {
                 READ_ERRORS.fetch_add(1, Ordering::Relaxed);

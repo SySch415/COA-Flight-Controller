@@ -52,7 +52,7 @@ pub async fn baro_task(mut baro: Bmp581<BaroSpi>, mut int: ExtiInput<'static, As
                     raw,
                 };
 
-                logger::try_push(&logger::BARO, &logger::BARO_STATS, sample);
+                logger::BARO.try_push(sample);
             }
             _ => {
                 READ_ERRORS.fetch_add(1, Ordering::Relaxed);

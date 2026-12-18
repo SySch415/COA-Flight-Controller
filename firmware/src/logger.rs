@@ -13,20 +13,36 @@ const BARO_DEPTH: usize = 8;
 /// ~5 IMU periods. Armed right after an IMU sample, so its alarm stays phase-locked to INT1.
 const IMU_TIMEOUT: Duration = Duration::from_millis(5);
 
-pub static IMU: Channel<CriticalSectionRawMutex, ImuSample, IMU_DEPTH> = Channel::new();
-pub static IMU_STATS: QueueStats = QueueStats::new();
+pub static IMU: Queue<ImuSample, IMU_DEPTH> = Queue::new();
 
-pub static BARO: Channel<CriticalSectionRawMutex, BaroSample, BARO_DEPTH> = Channel::new();
-pub static BARO_STATS: QueueStats = QueueStats::new();
+pub static BARO: Queue<BaroSample, BARO_DEPTH> = Queue::new();
 
-/// Never blocks: a full channel counts a drop.
-pub fn try_push<T, const N: usize>(
-    ch: &Channel<CriticalSectionRawMutex, T, N>,
-    stats: &QueueStats,
-    sample: T,
-) {
-    let sent = ch.try_send(sample).is_ok();
-    stats.record_send(sent, ch.len());
+pub struct Queue<T, const N: usize> {
+    ch: Channel<CriticalSectionRawMutex, T, N>,
+    pub stats: QueueStats,
+}
+
+impl<T, const N: usize> Queue<T, N> {
+    pub const fn new() -> Self {
+        Self {
+            ch: Channel::new(),
+            stats: QueueStats::new(),
+        }
+    }
+
+    /// No block; a full channel counts a drop.
+    pub fn try_push(&self, sample: T) {
+        let sent = self.ch.try_send(sample).is_ok();
+        self.stats.record_send(sent, self.ch.len());
+    }
+
+    pub async fn receive(&self) -> T {
+        self.ch.receive().await
+    }
+
+    pub fn try_receive(&self) -> Option<T> {
+        self.ch.try_receive().ok()
+    }
 }
 
 /// Drains both channels and counts seq gaps. Becomes the NOR logger in step 5b.
@@ -38,10 +54,10 @@ pub async fn logger_task() {
     loop {
         // IMU paces the loop; baro is drained alongside.
         if let Ok(s) = with_timeout(IMU_TIMEOUT, IMU.receive()).await {
-            IMU_STATS.record_recv(&mut prev_imu, &s);
+            IMU.stats.record_recv(&mut prev_imu, &s);
         }
-        while let Ok(s) = BARO.try_receive() {
-            BARO_STATS.record_recv(&mut prev_baro, &s);
+        while let Some(s) = BARO.try_receive() {
+            BARO.stats.record_recv(&mut prev_baro, &s);
         }
     }
 }

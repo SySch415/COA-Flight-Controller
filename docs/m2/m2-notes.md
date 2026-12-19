@@ -15,7 +15,7 @@ In progress.
 | 5a   | `BaroSample`, `QueueStats`; IMU (64) and baro (8) channels in `logger.rs`; IMU tap + baro send; drain task counting seq gaps            | Done (timing pass)            |
 | 5b   | Logger: records → page buffer → NOR page program; end-of-log scan at boot; flash-full stop; NOR polled on IMU arrivals, no `Timer` loop |                               |
 | 5c   | Commands on USART3 RX: erase / start / stop / dump; logging stopped after any reset                                                     |                               |
-| 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`)    |                               |
+| 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`)    | Done                          |
 | 6    | Rust dump tool in `tools/`                                                                                                              |                               |
 | 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                      |                               |
 
@@ -115,6 +115,22 @@ Baro: 3,055 INT pulses, period 19,940.71–19,950.71 µs, no gaps. All M1 limits
 6 of 9 slow wakes at 161–177 µs after baro INT: the known 4b cluster (60 ms baro deadline alarm), not new code. None within 0–40 µs after baro INT, so the baro `try_push` critical sections don't show. No cluster tied to the logger's receive or timeout (phase-locked to INT1). 3 scattered, matching 4b's unexplained background. 9 vs 5 is within run-to-run spread for ~5/min; one capture each.
 
 Drops, high-water marks and seq gaps not yet visible: step 5d.
+
+### Logger counters in the status frame (step 5d, 2026-12-19)
+
+Status frame 9 → 15 × u32: `log_{imu,baro}_{drops,hwm,gaps}`. Drops and gaps cumulative since boot (host diffs them; survives a lost frame); hwm reset each period with `swap(0)` (a max can't be diffed). `stream.py` fails the run on any drop or gap increase and keeps a run max of hwm, printed as `period (run max/depth)`. Depths hard-coded in `stream.py` (`LOG_DEPTH`).
+
+Hardware, default build, `stream.py` ~65 s:
+
+| Counter                | IMU (64)  | Baro (8)  |
+| ---------------------- | --------- | --------- |
+| Drops                  | +0        | +0        |
+| Gaps                   | +0        | +0        |
+| hwm, every period      | 1         | 1         |
+
+61,295 samples, 945.299 Hz, dt 1055–1060 µs, max read 33–35 µs; all other counters +0.
+
+hwm 1 is the floor: measured right after a successful send, and the drain empties the queue before the next arrival. 0 would mean no sends that period. Baseline for 5b: the 62.4 ms sector erase measured in 3b, blocking the drain, ≈ 59 IMU samples (of 64) and 3–4 baro (of 8); the DS max 400 ms ≈ 378 IMU samples, so erases can't block the drain inline.
 
 ## Carry forward
 

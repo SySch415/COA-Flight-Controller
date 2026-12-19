@@ -13,8 +13,12 @@ In progress.
 | 4a   | Baro bring-up on SPI4: init + one read at boot                                                                                          | Done (SPI mode 3 required)    |
 | 4b   | Baro task on P2 executor, DRDY + timestamp, rate measurement                                                                            | Done (PR #8)                  |
 | 5a   | `BaroSample`, `QueueStats`; IMU (64) and baro (8) channels in `logger.rs`; IMU tap + baro send; drain task counting seq gaps            | Done (timing pass)            |
-| 5b   | Logger: records → page buffer → NOR page program; end-of-log scan at boot; flash-full stop; NOR polled on IMU arrivals, no `Timer` loop |                               |
-| 5c   | Commands on USART3 RX: erase / start / stop / dump; logging stopped after any reset                                                     |                               |
+| 5b1  | End-of-log binary search (`log::Search`, `logger::find_end`)                                                                            | Done                          |
+| 5b2  | Header contents (git hash via `build.rs`, IMU/baro config read back); boot state from header + end                                      |                               |
+| 5c1  | Commands on USART3 RX: erase (writes header last) / start; logging stopped after any reset                                              |                               |
+| 5b3  | Logger: records → page buffer → NOR page program; NOR polled on IMU arrivals, no `Timer` loop                                           |                               |
+| 5b4  | Flash-full stop, error events, program deadline                                                                                         |                               |
+| 5c2  | Commands: stop / dump                                                                                                                   |                               |
 | 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`)    | Done                          |
 | 6    | Rust dump tool in `tools/`                                                                                                              |                               |
 | 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                      |                               |
@@ -130,7 +134,16 @@ Hardware, default build, `stream.py` ~65 s:
 
 61,295 samples, 945.299 Hz, dt 1055–1060 µs, max read 33–35 µs; all other counters +0.
 
-hwm 1 is the floor: measured right after a successful send, and the drain empties the queue before the next arrival. 0 would mean no sends that period. Baseline for 5b: the 62.4 ms sector erase measured in 3b, blocking the drain, ≈ 59 IMU samples (of 64) and 3–4 baro (of 8); the DS max 400 ms ≈ 378 IMU samples, so erases can't block the drain inline.
+hwm 1 is the floor: measured right after a successful send, and the drain empties the queue before the next arrival. 0 would mean no sends that period. Baseline for 5b: the logger never erases (NOR rules), so the stall to size for is a page program: 0.31 ms SPI transfer + 0.73 ms measured (3b) / 3 ms DS max BUSY ≈ 1–4 IMU samples. Criterion 4 allows hwm ≤ 32.
+
+### Logger design (step 5b, 2026-12-19)
+
+- **Program flow:** page program → release SPI3 → one SR1 read per IMU arrival; BUSY past a deadline (> 3 ms DS max) = flash error. No `Timer` polls: alarms phase-locked to INT1 (see timer-alarm load).
+- **Buffering:** one RAM page buffer. It's free once the 256 B are in the chip's page latch, so the drain keeps filling the next page during BUSY. Page full while still BUSY (shouldn't happen at rate: ~10.9 ms per page vs ≤ 4.4 ms per program): hold the record and let the queue absorb it. Expect hwm ≈ 2.
+- **End of log:** binary search for the first erased data page, ≤ 16 page reads (~5 ms). A torn page counts as used and is skipped. Can't see holes; erase-before-log keeps the log monotonic.
+- **Header:** written last by `erase`, as a completion marker; an interrupted erase leaves no valid header. `fw_version` = git short hash (`build.rs`). IMU/baro config read back from the sensors. No calibration values in M2 (raw data logged; spec lists them).
+- **Boot state:** valid header + end < pages → ready; end = pages → full; header erased, corrupt, other version, or config ≠ current → needs erase. No append across a config change.
+- **Order:** minimal erase/start commands (5c1) before the page writer, so 5b3 can be tested without a bench erase-at-boot (which would break the power-cut test).
 
 ## Carry forward
 

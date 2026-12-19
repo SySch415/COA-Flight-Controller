@@ -12,10 +12,10 @@ In progress.
 | 3b   | NOR driver + erase/program/verify test (`nor-test`)                                                                                     | Done (PR #7)                  |
 | 4a   | Baro bring-up on SPI4: init + one read at boot                                                                                          | Done (SPI mode 3 required)    |
 | 4b   | Baro task on P2 executor, DRDY + timestamp, rate measurement                                                                            | Done (PR #8)                  |
-| 5a   | `BaroSample`, `QueueStats`; IMU (64) and baro (8) channels in `logger.rs`; IMU tap + baro send; drain task counting seq gaps            | In progress (alarm test done) |
+| 5a   | `BaroSample`, `QueueStats`; IMU (64) and baro (8) channels in `logger.rs`; IMU tap + baro send; drain task counting seq gaps            | Done (timing pass)            |
 | 5b   | Logger: records → page buffer → NOR page program; end-of-log scan at boot; flash-full stop; NOR polled on IMU arrivals, no `Timer` loop |                               |
 | 5c   | Commands on USART3 RX: erase / start / stop / dump; logging stopped after any reset                                                     |                               |
-| 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) |                               |
+| 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`)    |                               |
 | 6    | Rust dump tool in `tools/`                                                                                                              |                               |
 | 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                      |                               |
 
@@ -100,6 +100,21 @@ Free-running slow wakes by time since the last PF15 toggle:
 Each alarm has two collision windows: arming and firing. Count scales with alarms that drift against INT1; the max doesn't (~6.5 µs in both runs, one critical section). All M1 limits pass (jitter < 20 µs, INT1 → read end < 200 µs).
 
 Open: phase-locked had 3 of its 12 slow wakes (incl. the 6.54 µs max) among 34 wakes where the last toggle came ~30 µs late (120–130 µs before INT1). Cause unknown; one run.
+
+### Channels + drain task (step 5a, 2026-12-18)
+
+`logger::Queue<T, N>` (channel + `QueueStats`): IMU 64, baro 8. `imu_task` and `baro_task` `try_push`; `logger_task` (thread mode) awaits IMU with a 5 ms timeout and drains baro with `try_receive`. Default build, 60.9 s capture, `--offset D4 --max-latency 4.0`.
+
+| Build                 | Slow wakes > 4 µs | Wake latency | Jitter p-p | INT1 → read end max |
+| --------------------- | ----------------- | ------------ | ---------- | ------------------- |
+| 4b final              | 5 / 61 s          | 2.12–5.67 µs | 6.21 µs    | 38.58 µs            |
+| 5a channels + drain   | 9 / 60.9 s        | 2.42–5.71 µs | 5.54 µs    | 38.75 µs            |
+
+Baro: 3,055 INT pulses, period 19,940.71–19,950.71 µs, no gaps. All M1 limits pass.
+
+6 of 9 slow wakes at 161–177 µs after baro INT: the known 4b cluster (60 ms baro deadline alarm), not new code. None within 0–40 µs after baro INT, so the baro `try_push` critical sections don't show. No cluster tied to the logger's receive or timeout (phase-locked to INT1). 3 scattered, matching 4b's unexplained background. 9 vs 5 is within run-to-run spread for ~5/min; one capture each.
+
+Drops, high-water marks and seq gaps not yet visible: step 5d.
 
 ## Carry forward
 

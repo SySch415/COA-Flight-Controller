@@ -11,6 +11,7 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, with_deadline, with_timeout};
 
 use crate::imu;
+use crate::logger;
 
 /// ≈ 68 ms at 945 Hz.
 const DEPTH: usize = 64;
@@ -49,6 +50,12 @@ fn status(freq_fine: i8) -> Status {
         tx_errors: TX_ERRORS.load(Ordering::Relaxed),
         read_us_max: imu::READ_US_MAX.swap(0, Ordering::Relaxed),
         dt_us_max: imu::WAKE.dt_us_max.swap(0, Ordering::Relaxed),
+        log_imu_drops: logger::IMU.stats.drops.load(Ordering::Relaxed),
+        log_imu_hwm: logger::IMU.stats.hwm.swap(0, Ordering::Relaxed),
+        log_imu_gaps: logger::IMU.stats.gaps.load(Ordering::Relaxed),
+        log_baro_drops: logger::BARO.stats.drops.load(Ordering::Relaxed),
+        log_baro_hwm: logger::BARO.stats.hwm.swap(0, Ordering::Relaxed),
+        log_baro_gaps: logger::BARO.stats.gaps.load(Ordering::Relaxed),
         freq_fine,
     }
 }

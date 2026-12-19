@@ -16,6 +16,8 @@ pub const PAGE_LEN: usize = 256;
 pub const SECTOR_LEN: u32 = 4096;
 pub const CAPACITY: u32 = 16 * 1024 * 1024;
 
+pub const PAGE_CNT: u32 = CAPACITY / PAGE_LEN as u32;
+
 /// Winbond EFh, W25Q128JV-IQ/JQ 4018h. IM/JM parts report EF 70 18.
 pub const JEDEC_ID: [u8; 3] = [0xEF, 0x40, 0x18];
 

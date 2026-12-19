@@ -14,7 +14,7 @@ mod stream;
 mod timer_load;
 
 use common::bmp581::{Bmp581, Config};
-use common::w25q::W25q;
+use common::w25q::{PAGE_CNT, W25q};
 use defmt::{Debug2Format, error, info, unwrap};
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::interrupt;
@@ -77,10 +77,16 @@ async fn main(spawner: Spawner) {
     );
 
     let mut nor = W25q::new(board.nor_spi);
-    match nor.init(&mut Delay).await {
-        Ok(()) => info!("NOR: JEDEC ID EF 40 18"),
-        Err(e) => error!("NOR: init failed: {}", Debug2Format(&e)),
-    }
+    let nor_ok = match nor.init(&mut Delay).await {
+        Ok(()) => {
+            info!("NOR: JEDEC ID EF 40 18");
+            true
+        }
+        Err(e) => {
+            error!("NOR: init failed: {}", Debug2Format(&e));
+            false
+        }
+    };
     match nor.status().await {
         Ok(s) => info!(
             "NOR: SR1 {=u8:#04x} SR2 {=u8:#04x} SR3 {=u8:#04x} busy {} unprotected {}",
@@ -91,6 +97,14 @@ async fn main(spawner: Spawner) {
             s.unprotected(),
         ),
         Err(e) => error!("NOR: status read failed: {}", Debug2Format(&e)),
+    }
+
+    if nor_ok {
+        match logger::find_end(&mut nor).await {
+            Ok(end) if end == PAGE_CNT => info!("NOR: flash full"),
+            Ok(end) => info!("NOR: page end {}", end),
+            Err(e) => error!("NOR: Read Failed: {}", Debug2Format(&e)),
+        }
     }
 
     let mut baro = Bmp581::new(board.baro_spi);

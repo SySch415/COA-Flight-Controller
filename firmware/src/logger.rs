@@ -1,9 +1,13 @@
 //! Sample channels into the logger. Producers: imu_task (P1), baro_task (P2). Consumer: logger_task (thread mode).
 
+use common::w25q::{Error, PAGE_CNT, PAGE_LEN, W25q};
 use common::{BaroSample, ImuSample, QueueStats};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, with_timeout};
+use embedded_hal_async::spi::SpiDevice;
+
+use common::log;
 
 /// ≈ 68 ms at 945 Hz.
 const IMU_DEPTH: usize = 64;
@@ -43,6 +47,17 @@ impl<T, const N: usize> Queue<T, N> {
     pub fn try_receive(&self) -> Option<T> {
         self.ch.try_receive().ok()
     }
+}
+
+pub async fn find_end<SPI: SpiDevice>(nor: &mut W25q<SPI>) -> Result<u32, Error<SPI::Error>> {
+    let mut s = log::Search::new(PAGE_CNT);
+    let mut buf = [0u8; PAGE_LEN];
+
+    while let Some(p) = s.probe() {
+        nor.read(p * PAGE_LEN as u32, &mut buf).await?;
+        s.record(!log::is_erased(&buf));
+    }
+    Ok(s.end())
 }
 
 /// Drains both channels and counts seq gaps. Becomes the NOR logger in step 5b.

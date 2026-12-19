@@ -363,6 +363,38 @@ impl Page {
     }
 }
 
+pub struct Search {
+    low: u32,
+    high: u32,
+}
+
+impl Search {
+    pub const fn new(pages: u32) -> Self {
+        Self {
+            // header(0) + 1 for first data page
+            low: 1,
+            high: pages,
+        }
+    }
+
+    pub fn probe(&self) -> Option<u32> {
+        (self.low < self.high).then(|| self.low + (self.high - self.low) / 2)
+    }
+
+    pub fn record(&mut self, used: bool) {
+        if let Some(mid) = self.probe() {
+            match used {
+                true => self.low = mid + 1,
+                false => self.high = mid,
+            }
+        }
+    }
+
+    pub fn end(&self) -> u32 {
+        self.low
+    }
+}
+
 /// True if the page was never programmed.
 pub fn is_erased(page: &[u8]) -> bool {
     page.iter().all(|&b| b == ERASED)
@@ -590,5 +622,62 @@ mod tests {
         assert_eq!(Header::decode(&p), Err(Error::Crc));
 
         assert_eq!(Header::decode(&[ERASED; PAGE_LEN]), Err(Error::Magic));
+    }
+
+    /// Runs a search over `pages` with pages `1..end` used. Returns (end, probes).
+    fn search(pages: u32, end: u32) -> (u32, u32) {
+        let mut s = Search::new(pages);
+        let mut probes = 0;
+        while let Some(p) = s.probe() {
+            assert!((1..pages).contains(&p), "probe {p} outside data pages");
+            s.record(p < end);
+            probes += 1;
+        }
+        (s.end(), probes)
+    }
+
+    #[test]
+    fn search_finds_every_end() {
+        // 1 = empty, 64 = full.
+        for end in 1..=64 {
+            assert_eq!(search(64, end).0, end);
+        }
+    }
+
+    #[test]
+    fn search_full_chip_is_logarithmic() {
+        let pages = 16 * 1024 * 1024 / PAGE_LEN as u32;
+        for end in [1, 2, 3, pages / 2, pages - 1, pages] {
+            let (found, probes) = search(pages, end);
+            assert_eq!(found, end);
+            assert!(probes <= 16, "end {end}: {probes} probes");
+        }
+    }
+
+    #[test]
+    fn search_record_after_done_is_noop() {
+        let mut s = Search::new(8);
+        while s.probe().is_some() {
+            s.record(true);
+        }
+        s.record(false);
+        assert_eq!(s.end(), 8);
+    }
+
+    #[test]
+    fn search_counts_torn_page_as_used() {
+        // Pages 1..3 full, page 4 torn by a power cut (one bit cleared at the end).
+        let mut flash = [[ERASED; PAGE_LEN]; 8];
+        for page in &mut flash[1..4] {
+            page.fill(0x00);
+        }
+        flash[4][PAGE_LEN - 1] = 0xFE;
+        assert!(!is_erased(&flash[4]));
+
+        let mut s = Search::new(8);
+        while let Some(p) = s.probe() {
+            s.record(!is_erased(&flash[p as usize]));
+        }
+        assert_eq!(s.end(), 5); // torn page skipped, never reprogrammed
     }
 }

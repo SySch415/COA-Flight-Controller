@@ -17,7 +17,8 @@ FRAME_B = bytes.fromhex(
 # From common::packet::encode_status, delimiter stripped.
 STATUS_FRAME = bytes.fromhex(
     "08 02 ca 9e 29 02 f8 85 01 03 ff 05 01 01 01 01 01 02 03 01 01 01 01 01 01"
-    " 01 01 01 01 02 53 01 01 03 23 04 01 04 f4 3b 11"
+    " 01 01 01 01 02 53 01 01 03 23 04 01 02 01 01 01 02 0c 01 01 02 02 01 01 01"
+    " 01 01 01 02 03 01 01 02 01 01 01 04 f4 52 ef"
 )
 
 
@@ -56,6 +57,12 @@ def test_decode_rust_status_frame():
         "tx_errors": 0,
         "read_us_max": 83,
         "dt_us_max": 1059,
+        "log_imu_drops": 1,
+        "log_imu_hwm": 12,
+        "log_imu_gaps": 2,
+        "log_baro_drops": 0,
+        "log_baro_hwm": 3,
+        "log_baro_gaps": 1,
         "freq_fine": -12,
     }
 
@@ -72,6 +79,25 @@ def test_checker_fw_faults_are_deltas():
     c.add_status({**st, "gaps": st["gaps"] + 2})
     assert c.fw_faults()["gaps"] == 2
     assert c.fw_faults()["int1_timeouts"] == 0
+
+
+def test_checker_log_counters_are_faults():
+    c = Checker()
+    _, st = decode(STATUS_FRAME)
+    c.add_status(st)
+    c.add_status({**st, "log_imu_drops": st["log_imu_drops"] + 1})
+    assert c.fw_faults()["log_imu_drops"] == 1
+    assert c.fw_faults()["log_baro_gaps"] == 0
+
+
+def test_checker_hwm_keeps_run_max():
+    # Firmware resets hwm each period: a quiet period must not hide an earlier peak.
+    c = Checker()
+    _, st = decode(STATUS_FRAME)
+    c.add_status({**st, "log_imu_hwm": 50})
+    c.add_status({**st, "log_imu_hwm": 3})
+    assert c.hwm_max["log_imu_hwm"] == 50
+    assert "log_imu_hwm 3 (run 50/64)" in c.fw_summary()
 
 
 def test_corrupted_frame_fails_crc():

@@ -23,8 +23,8 @@ TYPE_SAMPLE = 0x01
 TYPE_STATUS = 0x02
 # type, seq, t_us (low 32 bits), temp, gyro xyz, accel xyz, crc
 SAMPLE = struct.Struct("<BIIh3h3hH")
-# type, 9 × u32, freq_fine i8, crc
-STATUS = struct.Struct("<B9IbH")
+# type, 15 × u32, freq_fine i8, crc
+STATUS = struct.Struct("<B15IbH")
 STATUS_FIELDS = (
     "t_us",
     "int1_edges",
@@ -35,10 +35,30 @@ STATUS_FIELDS = (
     "tx_errors",
     "read_us_max",
     "dt_us_max",
+    "log_imu_drops",
+    "log_imu_hwm",
+    "log_imu_gaps",
+    "log_baro_drops",
+    "log_baro_hwm",
+    "log_baro_gaps",
     "freq_fine",
 )
 # Any increase during a run fails it.
-FAULT_COUNTERS = ("int1_timeouts", "read_errors", "gaps", "drops", "tx_errors")
+FAULT_COUNTERS = (
+    "int1_timeouts",
+    "read_errors",
+    "gaps",
+    "drops",
+    "tx_errors",
+    "log_imu_drops",
+    "log_imu_gaps",
+    "log_baro_drops",
+    "log_baro_gaps",
+)
+# Per status period in the frame; tracked as a run max here.
+HWM_FIELDS = ("log_imu_hwm", "log_baro_hwm")
+# Queue depths, firmware/src/logger.rs.
+LOG_DEPTH = {"log_imu_hwm": 64, "log_baro_hwm": 8}
 GAP_FACTOR = 1.5  # dt above this many periods = missed sample(s)
 EARLY_FACTOR = 0.95
 
@@ -134,11 +154,14 @@ class Checker:
         self.last = None  # last decoded sample, for the live line
         self.status_first = None
         self.status_last = None
+        self.hwm_max = dict.fromkeys(HWM_FIELDS, 0)
 
     def add_status(self, st: dict):
         if self.status_first is None:
             self.status_first = st
         self.status_last = st
+        for k in HWM_FIELDS:
+            self.hwm_max[k] = max(self.hwm_max[k], st[k])
 
     def fw_faults(self) -> dict:
         if self.status_first is None:
@@ -150,8 +173,12 @@ class Checker:
         if st is None:
             return "fw: no status yet"
         faults = ", ".join(f"{k} +{v}" for k, v in self.fw_faults().items())
+        hwm = ", ".join(
+            f"{k} {st[k]} (run {self.hwm_max[k]}/{LOG_DEPTH[k]})" for k in HWM_FIELDS
+        )
         return (
             f"fw: {faults}, max read {st['read_us_max']} us, max dt {st['dt_us_max']} us, "
+            f"{hwm}, "
             f"expected ODR {odr_hz(st['freq_fine']):.3f} Hz (FREQ_FINE {st['freq_fine']})"
         )
 

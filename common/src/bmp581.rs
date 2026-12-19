@@ -14,6 +14,8 @@ const REG_INT_STATUS: u8 = 0x27;
 const REG_STATUS: u8 = 0x28;
 const REG_OSR_CONFIG: u8 = 0x36;
 const REG_ODR_CONFIG: u8 = 0x37;
+const REG_DSP_CONFIG: u8 = 0x30;
+const REG_DSP_IIR: u8 = 0x31;
 const REG_OSR_EFF: u8 = 0x38;
 const REG_CMD: u8 = 0x7E;
 
@@ -76,11 +78,6 @@ impl Config {
 
     fn odr_reg(&self, mode: u8) -> u8 {
         ODR_DEEP_DIS | (self.odr & 0x1F) << 2 | mode
-    }
-
-    /// Log header `baro_config`: ODR, OSR_P, OSR_T, IIR.
-    pub fn log_bytes(&self) -> [u8; 4] {
-        [self.odr, self.osr_p as u8, self.osr_t as u8, 0]
     }
 }
 
@@ -200,6 +197,15 @@ impl<SPI: SpiDevice> Bmp581<SPI> {
     async fn write_reg(&mut self, reg: u8, val: u8) -> Result<(), Error<SPI::Error>> {
         self.spi.write(&[reg, val]).await.map_err(Error::Spi)
     }
+
+    pub async fn config_regs(&mut self) -> Result<[u8; 4], Error<SPI::Error>> {
+        Ok([
+            self.read_reg(REG_OSR_CONFIG).await?,
+            self.read_reg(REG_ODR_CONFIG).await?,
+            self.read_reg(REG_DSP_CONFIG).await?,
+            self.read_reg(REG_DSP_IIR).await?,
+        ])
+    }
 }
 
 #[cfg(test)]
@@ -265,7 +271,6 @@ mod tests {
         assert_eq!(c.osr_reg(), 0x60); // press_en, OSR_P ×16, OSR_T ×1
         assert_eq!(c.odr_reg(MODE_STANDBY), 0xBC); // deep_dis, 50 Hz, standby
         assert_eq!(c.odr_reg(MODE_NORMAL), 0xBD);
-        assert_eq!(c.log_bytes(), [0x0F, 4, 0, 0]);
     }
 
     #[test]
@@ -324,5 +329,22 @@ mod tests {
         assert_eq!(raw.temp, -0x0A_8000);
         assert_eq!(raw.temp_c(), -10.5);
         assert_eq!(raw.temp_log(), -2688);
+    }
+
+    #[test]
+    fn config_regs_in_header_order() {
+        // Distinct values: a swapped pair would fail.
+        let expect = [
+            rd(REG_OSR_CONFIG, &[0x60]),
+            rd(REG_ODR_CONFIG, &[0xBD]),
+            rd(REG_DSP_CONFIG, &[0x2B]),
+            rd(REG_DSP_IIR, &[0x00]),
+        ]
+        .concat();
+        let mut spi = Mock::new(&expect);
+        let mut dev = Bmp581::new(spi.clone());
+        let regs = block_on(dev.config_regs());
+        spi.done();
+        assert_eq!(regs, Ok([0x60, 0xBD, 0x2B, 0x00]));
     }
 }

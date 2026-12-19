@@ -56,7 +56,7 @@ async fn main(spawner: Spawner) {
     info!("clocks: {}", clocks);
 
     let mut board = Board::new(p);
-    info!("COA firmware up");
+    info!("COA firmware up, {}", env!("FW_VERSION"));
 
     let freq_fine = match imu::configure(&mut board.imu_spi).await {
         Ok(freq_fine) => {

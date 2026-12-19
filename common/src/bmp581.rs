@@ -12,10 +12,10 @@ const REG_INT_SOURCE: u8 = 0x15;
 const REG_TEMP_XLSB: u8 = 0x1D;
 const REG_INT_STATUS: u8 = 0x27;
 const REG_STATUS: u8 = 0x28;
-const REG_OSR_CONFIG: u8 = 0x36;
-const REG_ODR_CONFIG: u8 = 0x37;
 const REG_DSP_CONFIG: u8 = 0x30;
 const REG_DSP_IIR: u8 = 0x31;
+const REG_OSR_CONFIG: u8 = 0x36;
+const REG_ODR_CONFIG: u8 = 0x37;
 const REG_OSR_EFF: u8 = 0x38;
 const REG_CMD: u8 = 0x7E;
 
@@ -198,6 +198,7 @@ impl<SPI: SpiDevice> Bmp581<SPI> {
         self.spi.write(&[reg, val]).await.map_err(Error::Spi)
     }
 
+    /// returns actual configued values for osr, odr, dsp, and iir
     pub async fn config_regs(&mut self) -> Result<[u8; 4], Error<SPI::Error>> {
         Ok([
             self.read_reg(REG_OSR_CONFIG).await?,

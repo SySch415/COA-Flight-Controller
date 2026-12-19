@@ -13,8 +13,8 @@ pub const TYPE_STATUS: u8 = 0x02;
 
 /// Sample body: seq u32, t_us u32, temp i16, gyro 3×i16, accel 3×i16.
 const SAMPLE_BODY_LEN: usize = 22;
-/// Status body: 9 × u32, freq_fine i8.
-const STATUS_BODY_LEN: usize = 9 * 4 + 1;
+/// Status body: 15 × u32, freq_fine i8.
+const STATUS_BODY_LEN: usize = 15 * 4 + 1;
 
 /// type + body + CRC.
 const fn payload_len(body: usize) -> usize {
@@ -44,6 +44,15 @@ pub struct Status {
     pub read_us_max: u32,
     /// µs
     pub dt_us_max: u32,
+    /// Logger queues: channel full.
+    pub log_imu_drops: u32,
+    /// Most queued at once.
+    pub log_imu_hwm: u32,
+    /// Missing seq at the drain.
+    pub log_imu_gaps: u32,
+    pub log_baro_drops: u32,
+    pub log_baro_hwm: u32,
+    pub log_baro_gaps: u32,
     /// INTERNAL_FREQ_FINE (0x4F).
     pub freq_fine: i8,
 }
@@ -238,6 +247,12 @@ pub fn encode_status(s: &Status, out: &mut [u8; STATUS_FRAME_LEN]) -> usize {
     w.u32(s.tx_errors);
     w.u32(s.read_us_max);
     w.u32(s.dt_us_max);
+    w.u32(s.log_imu_drops);
+    w.u32(s.log_imu_hwm);
+    w.u32(s.log_imu_gaps);
+    w.u32(s.log_baro_drops);
+    w.u32(s.log_baro_hwm);
+    w.u32(s.log_baro_gaps);
     w.i8(s.freq_fine);
     finish(&mut p, out)
 }
@@ -283,6 +298,12 @@ pub fn decode(frame: &[u8]) -> Result<Packet, DecodeError> {
             tx_errors: r.u32(),
             read_us_max: r.u32(),
             dt_us_max: r.u32(),
+            log_imu_drops: r.u32(),
+            log_imu_hwm: r.u32(),
+            log_imu_gaps: r.u32(),
+            log_baro_drops: r.u32(),
+            log_baro_hwm: r.u32(),
+            log_baro_gaps: r.u32(),
             freq_fine: r.i8(),
         })),
         TYPE_SAMPLE | TYPE_STATUS => Err(DecodeError::Length),
@@ -315,6 +336,12 @@ mod tests {
             tx_errors: 0,
             read_us_max: 83,
             dt_us_max: 1059,
+            log_imu_drops: 1,
+            log_imu_hwm: 12,
+            log_imu_gaps: 2,
+            log_baro_drops: 0,
+            log_baro_hwm: 3,
+            log_baro_gaps: 1,
             freq_fine: -12,
         }
     }

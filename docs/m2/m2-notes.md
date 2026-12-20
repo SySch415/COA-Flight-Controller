@@ -146,6 +146,19 @@ hwm 1 is the floor: measured right after a successful send, and the drain emptie
 - **Boot read-back (2026-12-19):** IMU CTRL1/2/6/8 = `09 09 0C 03`; baro OSR/ODR/DSP_CONFIG/DSP_IIR = `60 BD 03 00` (DSP_CONFIG `03` is the reset value, bits not decoded). First boot on the breadboard chip: needs erase (Blank).
 - **Order:** minimal erase/start commands (5c1) before the page writer, so 5b3 can be tested without a bench erase-at-boot (which would break the power-cut test).
 
+### Interrupt priorities (2026-12-20)
+
+Rule: an IRQ's priority matches the task it wakes. Embassy sets every DMA IRQ to P0 by default; NOR and stream TX had kept it.
+
+| Priority | IRQs |
+| -------- | ---- |
+| P0 | IMU: EXTI15_10, DMA2 S2/S3 |
+| P1 | IMU executor (UART4) |
+| P2 | Baro: EXTI4, DMA2 S0/S1; baro executor (UART5) |
+| P3 | NOR SPI3 DMA1 S0/S5, stream TX DMA1 S3, cmd RX (USART3, DMA1 S1, step 5c1) |
+
+Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow wakes (4 in the 160–180 µs baro-deadline cluster, 2 background), INT1 → read end max 36.46 µs. No regression. Background outliers unchanged, so stream TX at P0 is unlikely to be their cause. NOR change gets its real test under page programs (5b3).
+
 ## Commands (step 5c1, 2026-12-20)
 
 - **Path:** PC → ST-LINK VCP → USART3 RX (PD9), ring-buffered DMA (DMA1 stream 1, req 4). `cmd_task` deframes and sends a `Command` on a channel; `logger_task` owns `nor`, header and `LogState` and executes. One owner per peripheral, no mutex.

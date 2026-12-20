@@ -395,6 +395,33 @@ impl Search {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogState {
+    Ready { end: u32 },
+    Full,
+    NeedsErase(Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Blank,
+    Corrupt(Error),
+    Mismatch,
+}
+
+pub fn classify(header_page: &[u8], end: u32, pages: u32, current: &Header) -> LogState {
+    if is_erased(header_page) {
+        LogState::NeedsErase(Reason::Blank)
+    } else {
+        match Header::decode(header_page) {
+            Ok(h) if h != *current => LogState::NeedsErase(Reason::Mismatch),
+            Err(e) => LogState::NeedsErase(Reason::Corrupt(e)),
+            Ok(_) if end == pages => LogState::Full,
+            Ok(_) => LogState::Ready { end },
+        }
+    }
+}
+
 /// True if the page was never programmed.
 pub fn is_erased(page: &[u8]) -> bool {
     page.iter().all(|&b| b == ERASED)

@@ -4,24 +4,24 @@ In progress.
 
 ## Plan
 
-| Step | Work                                                                                                                                    | Status                        |
-| ---- | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| 1    | Log format, `common/src/log.rs`                                                                                                         | Done                          |
-| 2    | BMP581 driver, `common/src/bmp581.rs`                                                                                                   | Done (PR #6)                  |
-| 3a   | NOR bring-up: JEDEC ID, status registers                                                                                                | Done                          |
-| 3b   | NOR driver + erase/program/verify test (`nor-test`)                                                                                     | Done (PR #7)                  |
-| 4a   | Baro bring-up on SPI4: init + one read at boot                                                                                          | Done (SPI mode 3 required)    |
-| 4b   | Baro task on P2 executor, DRDY + timestamp, rate measurement                                                                            | Done (PR #8)                  |
-| 5a   | `BaroSample`, `QueueStats`; IMU (64) and baro (8) channels in `logger.rs`; IMU tap + baro send; drain task counting seq gaps            | Done (timing pass)            |
-| 5b1  | End-of-log binary search (`log::Search`, `logger::find_end`)                                                                            | Done                          |
-| 5b2  | Header contents (git hash via `build.rs`, IMU/baro config read back); boot state from header + end                                      |                               |
-| 5c1  | Commands on USART3 RX: erase (writes header last) / start; logging stopped after any reset                                              |                               |
-| 5b3  | Logger: records → page buffer → NOR page program; NOR polled on IMU arrivals, no `Timer` loop                                           |                               |
-| 5b4  | Flash-full stop, error events, program deadline                                                                                         |                               |
-| 5c2  | Commands: stop / dump                                                                                                                   |                               |
-| 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`)    | Done                          |
-| 6    | Rust dump tool in `tools/`                                                                                                              |                               |
-| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                      |                               |
+| Step | Work                                                                                                                                 | Status                     |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------- |
+| 1    | Log format, `common/src/log.rs`                                                                                                      | Done                       |
+| 2    | BMP581 driver, `common/src/bmp581.rs`                                                                                                | Done (PR #6)               |
+| 3a   | NOR bring-up: JEDEC ID, status registers                                                                                             | Done                       |
+| 3b   | NOR driver + erase/program/verify test (`nor-test`)                                                                                  | Done (PR #7)               |
+| 4a   | Baro bring-up on SPI4: init + one read at boot                                                                                       | Done (SPI mode 3 required) |
+| 4b   | Baro task on P2 executor, DRDY + timestamp, rate measurement                                                                         | Done (PR #8)               |
+| 5a   | `BaroSample`, `QueueStats`; IMU (64) and baro (8) channels in `logger.rs`; IMU tap + baro send; drain task counting seq gaps         | Done (timing pass)         |
+| 5b1  | End-of-log binary search (`log::Search`, `logger::find_end`)                                                                         | Done                       |
+| 5b2  | Header contents (git hash via `build.rs`, IMU/baro config read back); boot state from header + end                                   | Done                       |
+| 5c1  | Commands on USART3 RX: erase (writes header last) / start; logging stopped after any reset                                           |                            |
+| 5b3  | Logger: records → page buffer → NOR page program; NOR polled on IMU arrivals, no `Timer` loop                                        |                            |
+| 5b4  | Flash-full stop, error events, program deadline                                                                                      |                            |
+| 5c2  | Commands: stop / dump                                                                                                                |                            |
+| 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) | Done                       |
+| 6    | Rust dump tool in `tools/`                                                                                                           |                            |
+| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                   |                            |
 
 ## Bring-up
 
@@ -109,10 +109,10 @@ Open: phase-locked had 3 of its 12 slow wakes (incl. the 6.54 µs max) among 34 
 
 `logger::Queue<T, N>` (channel + `QueueStats`): IMU 64, baro 8. `imu_task` and `baro_task` `try_push`; `logger_task` (thread mode) awaits IMU with a 5 ms timeout and drains baro with `try_receive`. Default build, 60.9 s capture, `--offset D4 --max-latency 4.0`.
 
-| Build                 | Slow wakes > 4 µs | Wake latency | Jitter p-p | INT1 → read end max |
-| --------------------- | ----------------- | ------------ | ---------- | ------------------- |
-| 4b final              | 5 / 61 s          | 2.12–5.67 µs | 6.21 µs    | 38.58 µs            |
-| 5a channels + drain   | 9 / 60.9 s        | 2.42–5.71 µs | 5.54 µs    | 38.75 µs            |
+| Build               | Slow wakes > 4 µs | Wake latency | Jitter p-p | INT1 → read end max |
+| ------------------- | ----------------- | ------------ | ---------- | ------------------- |
+| 4b final            | 5 / 61 s          | 2.12–5.67 µs | 6.21 µs    | 38.58 µs            |
+| 5a channels + drain | 9 / 60.9 s        | 2.42–5.71 µs | 5.54 µs    | 38.75 µs            |
 
 Baro: 3,055 INT pulses, period 19,940.71–19,950.71 µs, no gaps. All M1 limits pass.
 
@@ -126,11 +126,11 @@ Status frame 9 → 15 × u32: `log_{imu,baro}_{drops,hwm,gaps}`. Drops and gaps 
 
 Hardware, default build, `stream.py` ~65 s:
 
-| Counter                | IMU (64)  | Baro (8)  |
-| ---------------------- | --------- | --------- |
-| Drops                  | +0        | +0        |
-| Gaps                   | +0        | +0        |
-| hwm, every period      | 1         | 1         |
+| Counter           | IMU (64) | Baro (8) |
+| ----------------- | -------- | -------- |
+| Drops             | +0       | +0       |
+| Gaps              | +0       | +0       |
+| hwm, every period | 1        | 1        |
 
 61,295 samples, 945.299 Hz, dt 1055–1060 µs, max read 33–35 µs; all other counters +0.
 
@@ -142,7 +142,8 @@ hwm 1 is the floor: measured right after a successful send, and the drain emptie
 - **Buffering:** one RAM page buffer. It's free once the 256 B are in the chip's page latch, so the drain keeps filling the next page during BUSY. Page full while still BUSY (shouldn't happen at rate: ~10.9 ms per page vs ≤ 4.4 ms per program): hold the record and let the queue absorb it. Expect hwm ≈ 2.
 - **End of log:** binary search for the first erased data page, ≤ 16 page reads (~5 ms). A torn page counts as used and is skipped. Can't see holes; erase-before-log keeps the log monotonic.
 - **Header:** written last by `erase`, as a completion marker; an interrupted erase leaves no valid header. `fw_version` = git short hash (`build.rs`). IMU/baro config read back from the sensors. No calibration values in M2 (raw data logged; spec lists them).
-- **Boot state:** valid header + end < pages → ready; end = pages → full; header erased, corrupt, other version, or config ≠ current → needs erase. No append across a config change.
+- **Boot state:** valid header + end < pages → ready; end = pages → full; header erased, corrupt, other version, or config ≠ current → needs erase. No append across a config change. A config read-back failure leaves logging unavailable (no header built, boot continues).
+- **Boot read-back (2026-12-19):** IMU CTRL1/2/6/8 = `09 09 0C 03`; baro OSR/ODR/DSP_CONFIG/DSP_IIR = `60 BD 03 00` (DSP_CONFIG `03` is the reset value, bits not decoded). First boot on the breadboard chip: needs erase (Blank).
 - **Order:** minimal erase/start commands (5c1) before the page writer, so 5b3 can be tested without a bench erase-at-boot (which would break the power-cut test).
 
 ## Carry forward

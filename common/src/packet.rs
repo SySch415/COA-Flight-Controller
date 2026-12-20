@@ -10,11 +10,15 @@ use crate::ImuSample;
 
 pub const TYPE_SAMPLE: u8 = 0x01;
 pub const TYPE_STATUS: u8 = 0x02;
+pub const CMD_ERASE: u8 = 0x10;
+pub const CMD_START: u8 = 0x11;
 
 /// Sample body: seq u32, t_us u32, temp i16, gyro 3×i16, accel 3×i16.
 const SAMPLE_BODY_LEN: usize = 22;
 /// Status body: 15 × u32, freq_fine i8.
 const STATUS_BODY_LEN: usize = 15 * 4 + 1;
+
+pub const CMD_FRAME_LEN: usize = frame_len(0);
 
 /// type + body + CRC.
 const fn payload_len(body: usize) -> usize {
@@ -73,6 +77,12 @@ pub enum DecodeError {
     Crc,
     /// Unknown type byte.
     UnknownType(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Erase,
+    Start,
 }
 
 /// CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR.
@@ -307,6 +317,33 @@ pub fn decode(frame: &[u8]) -> Result<Packet, DecodeError> {
             freq_fine: r.i8(),
         })),
         TYPE_SAMPLE | TYPE_STATUS => Err(DecodeError::Length),
+        t => Err(DecodeError::UnknownType(t)),
+    }
+}
+
+/// Host → device. Returns frame length, delimiter included.
+pub fn encode_command(c: Command, out: &mut [u8; CMD_FRAME_LEN]) -> usize {
+    let mut p = [0u8; payload_len(0)];
+    p[0] = match c {
+        Command::Erase => CMD_ERASE,
+        Command::Start => CMD_START,
+    };
+    finish(&mut p, out)
+}
+
+pub fn decode_command(frame: &[u8]) -> Result<Command, DecodeError> {
+    let mut payl = [0u8; payload_len(0)];
+    let n = cobs_decode(frame, &mut payl)?;
+    if n != payload_len(0) {
+        return Err(DecodeError::Length); // type + CRC, no body
+    }
+    let crc = u16::from_le_bytes([payl[1], payl[2]]);
+    if crc16(&payl[..1]) != crc {
+        return Err(DecodeError::Crc);
+    }
+    match payl[0] {
+        CMD_ERASE => Ok(Command::Erase),
+        CMD_START => Ok(Command::Start),
         t => Err(DecodeError::UnknownType(t)),
     }
 }

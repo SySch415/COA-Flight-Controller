@@ -49,6 +49,13 @@ async fn main(spawner: Spawner) {
     interrupt::DMA2_STREAM0.set_priority(Priority::P2);
     interrupt::DMA2_STREAM1.set_priority(Priority::P2);
 
+    // nor dma stream to p3
+    interrupt::DMA1_STREAM0.set_priority(Priority::P3);
+    interrupt::DMA1_STREAM5.set_priority(Priority::P3);
+
+    // stream tx to p3
+    interrupt::DMA1_STREAM3.set_priority(Priority::P3);
+
     let mut cp = cortex_m::Peripherals::take().unwrap();
     // I-cache only for now
     cp.SCB.enable_icache();
@@ -202,7 +209,6 @@ async fn main(spawner: Spawner) {
         period_us
     )));
 
-    // P1: below the EXTI/DMA IRQs (P0) it waits on, above thread mode.
     interrupt::UART4.set_priority(Priority::P1);
     let high_spawner = EXECUTOR_HIGH.start(interrupt::UART4);
 

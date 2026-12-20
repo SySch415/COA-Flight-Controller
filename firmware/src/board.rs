@@ -9,7 +9,7 @@ use embassy_stm32::rcc::{
 };
 use embassy_stm32::spi::{self, Spi, mode::Master};
 use embassy_stm32::time::Hertz;
-use embassy_stm32::usart::{self, UartTx};
+use embassy_stm32::usart::{self, RingBufferedUartRx, Uart, UartTx};
 use embassy_stm32::{Config, Peripherals, bind_interrupts, dma, interrupt, peripherals};
 use embassy_time::Delay;
 use embedded_hal_bus::spi::ExclusiveDevice;
@@ -53,6 +53,7 @@ pub fn clock_config() -> Config {
 // EXTI lines 10-15 share one interrupt; PF12 (IMU INT1) is line 12.
 bind_interrupts!(struct Irqs {
     DMA1_STREAM0 => dma::InterruptHandler<peripherals::DMA1_CH0>;
+    DMA1_STREAM1 => dma::InterruptHandler<peripherals::DMA1_CH1>;
     DMA1_STREAM3 => dma::InterruptHandler<peripherals::DMA1_CH3>;
     DMA1_STREAM5 => dma::InterruptHandler<peripherals::DMA1_CH5>;
     DMA2_STREAM0 => dma::InterruptHandler<peripherals::DMA2_CH0>;
@@ -61,7 +62,11 @@ bind_interrupts!(struct Irqs {
     DMA2_STREAM3 => dma::InterruptHandler<peripherals::DMA2_CH3>;
     EXTI4 => exti::InterruptHandler<interrupt::typelevel::EXTI4>;
     EXTI15_10 => exti::InterruptHandler<interrupt::typelevel::EXTI15_10>;
+    USART3 => usart::InterruptHandler<peripherals::USART3>;
 });
+
+/// Command RX ring buffer. Commands are 5 bytes; this covers bursts of junk between reads.
+const CMD_RX_BUF_LEN: usize = 64;
 
 pub const STREAM_BAUD: u32 = 921_600;
 
@@ -105,6 +110,8 @@ pub struct Board {
     pub t_alarm: Output<'static>,
     /// Sample stream to the PC: USART3 TX -> ST-LINK virtual COM port.
     pub stream_tx: UartTx<'static, Async>,
+    /// Commands from the PC: ST-LINK virtual COM port -> USART3 RX, DMA ring buffer.
+    pub cmd_rx: RingBufferedUartRx<'static>,
 }
 
 impl Board {
@@ -131,6 +138,7 @@ impl Board {
     /// | T end    | PF14 | CN10-8 (D4)  |
     /// | T alarm  | PF15 | CN10-12 (D2) |
     /// | VCP TX   | PD8  | ST-LINK (UM1974 Table 9, SB5 ON) |
+    /// | VCP RX   | PD9  | ST-LINK (UM1974 Table 9, SB6 ON) |
     pub fn new(p: Peripherals) -> Self {
         let led_status = Output::new(p.PB0, Level::Low, Speed::Low);
 
@@ -209,13 +217,18 @@ impl Board {
 
         let mut uart_cfg = usart::Config::default(); // 8N1
         uart_cfg.baudrate = STREAM_BAUD;
-        let stream_tx = defmt::unwrap!(UartTx::new(
+        let uart = defmt::unwrap!(Uart::new(
             p.USART3,   // peripheral
+            p.PD9,      // RX
             p.PD8,      // TX
             p.DMA1_CH3, // TX DMA
-            Irqs,       // DMA IRQ binding
+            p.DMA1_CH1, // RX DMA
+            Irqs,       // USART + DMA IRQ bindings
             uart_cfg,   // config
         ));
+        let (stream_tx, rx) = uart.split();
+        let rx_buf = defmt::unwrap!(cortex_m::singleton!(: [u8; CMD_RX_BUF_LEN] = [0; CMD_RX_BUF_LEN]));
+        let cmd_rx = rx.into_ring_buffered(rx_buf);
 
         Self {
             led_status,
@@ -229,6 +242,7 @@ impl Board {
             #[cfg(feature = "timer-load")]
             t_alarm,
             stream_tx,
+            cmd_rx,
         }
     }
 }

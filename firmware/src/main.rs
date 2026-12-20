@@ -14,8 +14,9 @@ mod stream;
 mod timer_load;
 
 use common::bmp581::{Bmp581, Config};
-use common::w25q::{PAGE_CNT, W25q};
-use defmt::{Debug2Format, error, info, unwrap};
+use common::log;
+use common::w25q::W25q;
+use defmt::{Debug2Format, error, info, unwrap, warn};
 use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::interrupt;
 use embassy_stm32::interrupt::{InterruptExt, Priority};
@@ -68,10 +69,16 @@ async fn main(spawner: Spawner) {
             0 // nominal
         }
     };
-    match imu::config_regs(&mut board.imu_spi).await {
-        Ok(r) => info!("IMU: CTRL1/2/6/8 {=[u8]:02x}", r),
-        Err(e) => error!("IMU: config read-back failed: {}", e),
-    }
+    let imu_config = match imu::config_regs(&mut board.imu_spi).await {
+        Ok(imu_config) => {
+            info!("IMU: CTRL1/2/6/8 {=[u8]:02x}", imu_config);
+            Some(imu_config)
+        }
+        Err(e) => {
+            error!("IMU: config read-back failed: {}", e);
+            None
+        }
+    };
     let period_us = common::period_us(freq_fine);
     info!(
         "IMU: FREQ_FINE {} -> ODR {} Hz, period {} us",
@@ -95,20 +102,12 @@ async fn main(spawner: Spawner) {
         Ok(s) => info!(
             "NOR: SR1 {=u8:#04x} SR2 {=u8:#04x} SR3 {=u8:#04x} busy {} unprotected {}",
             s.sr1,
-            s.sr3,
             s.sr2,
+            s.sr3,
             s.busy(),
             s.unprotected(),
         ),
         Err(e) => error!("NOR: status read failed: {}", Debug2Format(&e)),
-    }
-
-    if nor_ok {
-        match logger::find_end(&mut nor).await {
-            Ok(end) if end == PAGE_CNT => info!("NOR: flash full"),
-            Ok(end) => info!("NOR: page end {}", end),
-            Err(e) => error!("NOR: Read Failed: {}", Debug2Format(&e)),
-        }
     }
 
     let mut baro = Bmp581::new(board.baro_spi);
@@ -122,10 +121,47 @@ async fn main(spawner: Spawner) {
             false
         }
     };
-    if baro_ok {
+    let baro_config = if baro_ok {
         match baro.config_regs().await {
-            Ok(r) => info!("BARO: OSR/ODR/DSP/IIR {=[u8]:02x}", r),
-            Err(e) => error!("BARO: config read-back failed: {}", Debug2Format(&e)),
+            Ok(r) => {
+                info!("BARO: OSR/ODR/DSP/IIR {=[u8]:02x}", r);
+                Some(r)
+            }
+            Err(e) => {
+                error!("BARO: config read-back failed: {}", Debug2Format(&e));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let src = env!("FW_VERSION").as_bytes();
+    let n = src.len().min(8);
+    let mut buf = [0u8; 8];
+    buf[..n].copy_from_slice(&src[..n]);
+
+    let header = match (imu_config, baro_config) {
+        (Some(i), Some(b)) => Some(log::Header {
+            fw_version: buf,
+            imu_freq_fine: freq_fine,
+            imu_config: i,
+            baro_config: b,
+        }),
+        _ => {
+            error!("NOR: log unavailable, config read_bavk failed");
+            None
+        }
+    };
+
+    if nor_ok && let Some(h) = &header {
+        match logger::boot_state(&mut nor, h).await {
+            Ok(log::LogState::Ready { end }) => info!("NOR: log ready, page end {}", end),
+            Ok(log::LogState::Full) => info!("NOR: log full"),
+            Ok(log::LogState::NeedsErase(r)) => {
+                warn!("NOR: log needs erase -- {}", Debug2Format(&r))
+            }
+            Err(e) => error!("NOR: Read Failed: {}", Debug2Format(&e)),
         }
     }
 

@@ -60,6 +60,17 @@ pub async fn find_end<SPI: SpiDevice>(nor: &mut W25q<SPI>) -> Result<u32, Error<
     Ok(s.end())
 }
 
+pub async fn boot_state<SPI: SpiDevice>(
+    nor: &mut W25q<SPI>,
+    current: &log::Header,
+) -> Result<log::LogState, Error<SPI::Error>> {
+    let mut page = [0u8; PAGE_LEN];
+    nor.read(0, &mut page).await?;
+    let end = find_end(nor).await?;
+
+    Ok(log::classify(&page, end, PAGE_CNT, current))
+}
+
 /// Drains both channels and counts seq gaps. Becomes the NOR logger in step 5b.
 #[embassy_executor::task]
 pub async fn logger_task() {

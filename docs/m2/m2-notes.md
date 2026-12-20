@@ -146,6 +146,16 @@ hwm 1 is the floor: measured right after a successful send, and the drain emptie
 - **Boot read-back (2026-12-19):** IMU CTRL1/2/6/8 = `09 09 0C 03`; baro OSR/ODR/DSP_CONFIG/DSP_IIR = `60 BD 03 00` (DSP_CONFIG `03` is the reset value, bits not decoded). First boot on the breadboard chip: needs erase (Blank).
 - **Order:** minimal erase/start commands (5c1) before the page writer, so 5b3 can be tested without a bench erase-at-boot (which would break the power-cut test).
 
+## Commands (step 5c1, 2026-12-20)
+
+- **Path:** PC → ST-LINK VCP → USART3 RX (PD9), ring-buffered DMA (DMA1 stream 1, req 4). `cmd_task` deframes and sends a `Command` on a channel; `logger_task` owns `nor`, header and `LogState` and executes. One owner per peripheral, no mutex.
+- **Frame:** same as the stream: `COBS(type + body + CRC16) + 0x00`. One type byte per command, no body. CRC so line noise can't trigger an erase.
+- **erase:** allowed when not logging and the header is `Some`. Chip erase (~40 s typ, DS max to confirm), BUSY polled every ~100 ms with a timeout (`Timer` is fine here: idle only, never during a measured run), then header → page 0, read back, `classify` → `Ready { end: 1 }`. Chip erase, not erase-to-end: `find_end` can't see data beyond a hole (the 3b data at page 4656).
+- **start:** allowed only from `Ready`; state → logging from `end`. Writing comes in 5b3.
+- **Replies:** in the 1 Hz status frame (log state, end page, last command + result); `stream_task` keeps sole ownership of TX.
+- **Host:** `stream.py --send erase|start`. One process owns the port. Confirm prompt for erase on the host only.
+- **Steps:** a) `common` command frame + tests; b) USART3 split, RX ring buffer, `cmd_task`; c) `logger_task` takes over `nor`/header/state, erase + start; d) status fields; e) `stream.py --send`; f) hardware check (erase, reboot → `Ready { end: 1 }`, start).
+
 ## Carry forward
 
 - **PCB:** W25Q128JV output drive is 25 % (SR3 DRV1:DRV0 = 11, IQ factory default, DS). Fine at 6.75 MHz on the breadboard. If SPI3 runs faster on the PCB, check MISO edges on a scope; raise drive with a volatile SR3 write at boot only if needed.
@@ -155,4 +165,6 @@ hwm 1 is the floor: measured right after a successful send, and the drain emptie
 - **Timeouts and critical sections:** every deadline in a task not phase-locked to the IMU adds a random-phase alarm that masks all IRQs. Collision rate grows with alarms/s, and the masked time grows with timer-queue length. `CriticalSectionRawMutex` channels mask too. Keep deadlines per loop minimal (step 5 logger/commands) and re-measure. Measured in step 5a: free-running 200 µs alarms give ~6× the slow wakes of phase-locked ones at the same rate, same max. Logger: poll NOR status on IMU sample arrival and check deadlines against `Instant::now()`, not a `Timer` poll loop.
 - **Low-priority supervisor (revisit):** non-IMU tasks wait without per-wait timeouts; a low-priority task checks their progress (e.g. `WAKE` counters) and flags stalls. Removes their timer alarms entirely; needs a decision on how it fits the every-wait-has-a-timeout rule. Step 5a: it would cut slow-wake count, not the max (only BASEPRI does that), so it's a structure decision, not a timing need.
 - **IMU hardware timestamps:** capture INT1 with a timer input-capture channel so sample timestamps don't depend on software wake latency. PCB: route INT1 to an input-capture-capable pin.
+- **Commands in flight:** UART is the M2 bench source only. Later the radio deframer and the flight state machine push the same `Command`s (start on arm, stop on landed; erase refused unless IDLE). Radio commands need a sequence number and a key on top of the CRC.
+- **Reset in flight:** M2 keeps logging stopped after any reset until `start`. In flight that loses the rest of the flight after a brownout or watchdog reset. Flight policy: if armed/flying before the reset (flag in backup-domain RAM), resume at `find_end` immediately. The mechanism (header + `find_end`) already supports it.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.

@@ -707,4 +707,97 @@ mod tests {
         }
         assert_eq!(s.end(), 5); // torn page skipped, never reprogrammed
     }
+
+    const PAGES: u32 = 64;
+
+    fn current() -> Header {
+        Header {
+            fw_version: *b"2bf975d\0",
+            imu_freq_fine: -12,
+            imu_config: [0x09, 0x09, 0x0C, 0x03],
+            baro_config: [0x60, 0xBD, 0x03, 0x00],
+        }
+    }
+
+    #[test]
+    fn classify_valid_header_is_ready_or_full() {
+        let page = current().encode();
+        for end in [1, 2, PAGES - 1] {
+            assert_eq!(
+                classify(&page, end, PAGES, &current()),
+                LogState::Ready { end }
+            );
+        }
+        assert_eq!(classify(&page, PAGES, PAGES, &current()), LogState::Full);
+    }
+
+    #[test]
+    fn classify_blank_header_needs_erase() {
+        // Fresh chip, or erase cut before the header was written (data may remain).
+        let page = [ERASED; PAGE_LEN];
+        for end in [1, 10, PAGES] {
+            assert_eq!(
+                classify(&page, end, PAGES, &current()),
+                LogState::NeedsErase(Reason::Blank)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_corrupt_header_needs_erase() {
+        let good = current().encode();
+        let corrupt = |p: &[u8]| classify(p, 10, PAGES, &current());
+
+        let mut p = good;
+        p[0] = b'X';
+        assert_eq!(
+            corrupt(&p),
+            LogState::NeedsErase(Reason::Corrupt(Error::Magic))
+        );
+
+        let mut p = good;
+        p[4] = 2;
+        assert_eq!(
+            corrupt(&p),
+            LogState::NeedsErase(Reason::Corrupt(Error::Version(2)))
+        );
+
+        let mut p = good;
+        p[10] ^= 0x80;
+        assert_eq!(
+            corrupt(&p),
+            LogState::NeedsErase(Reason::Corrupt(Error::Crc))
+        );
+    }
+
+    #[test]
+    fn classify_torn_header_needs_erase() {
+        // Header program cut partway: the tail, CRC included, is still erased.
+        let mut p = current().encode();
+        p[12..].fill(ERASED);
+        assert_eq!(
+            classify(&p, 1, PAGES, &current()),
+            LogState::NeedsErase(Reason::Corrupt(Error::Crc))
+        );
+    }
+
+    #[test]
+    fn classify_mismatch_needs_erase() {
+        let mut others = [current(); 4];
+        others[0].fw_version = *b"beaabb6+";
+        others[1].imu_freq_fine = -11;
+        others[2].imu_config[0] = 0x08;
+        others[3].baro_config[2] = 0x02;
+        for h in others {
+            let page = h.encode();
+            // Mismatch wins over both empty and full.
+            for end in [1, 10, PAGES] {
+                assert_eq!(
+                    classify(&page, end, PAGES, &current()),
+                    LogState::NeedsErase(Reason::Mismatch),
+                    "{h:?} end {end}"
+                );
+            }
+        }
+    }
 }

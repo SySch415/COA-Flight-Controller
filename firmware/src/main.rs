@@ -68,6 +68,10 @@ async fn main(spawner: Spawner) {
             0 // nominal
         }
     };
+    match imu::config_regs(&mut board.imu_spi).await {
+        Ok(r) => info!("IMU: CTRL1/2/6/8 {=[u8]:02x}", r),
+        Err(e) => error!("IMU: config read-back failed: {}", e),
+    }
     let period_us = common::period_us(freq_fine);
     info!(
         "IMU: FREQ_FINE {} -> ODR {} Hz, period {} us",
@@ -118,6 +122,12 @@ async fn main(spawner: Spawner) {
             false
         }
     };
+    if baro_ok {
+        match baro.config_regs().await {
+            Ok(r) => info!("BARO: OSR/ODR/DSP/IIR {=[u8]:02x}", r),
+            Err(e) => error!("BARO: config read-back failed: {}", Debug2Format(&e)),
+        }
+    }
 
     match with_timeout(
         Duration::from_millis(60),

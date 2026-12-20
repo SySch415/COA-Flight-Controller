@@ -153,6 +153,25 @@ pub async fn configure(spi: &mut ImuSpi) -> Result<i8, ImuError> {
     result
 }
 
+/// SPI read command for CTRL1 (0x10): bit 7 set = read.
+const CTRL_BURST_CMD: u8 = 0x80 | 0x10;
+/// Command byte + CTRL1..CTRL8 (0x10..0x17).
+const CTRL_BURST_LEN: usize = 9;
+
+/// CTRL1 (accel ODR/mode), CTRL2 (gyro ODR/mode), CTRL6 (gyro FS/LPF1),
+/// CTRL8 (accel FS/LPF2): the log header's `imu_config`. One burst; needs
+/// auto-increment (set by `configure`). Expected after M1 config: 09 09 0C 03.
+pub async fn config_regs(spi: &mut ImuSpi) -> Result<[u8; 4], ImuError> {
+    let mut buf = [0u8; CTRL_BURST_LEN];
+    buf[0] = CTRL_BURST_CMD;
+    with_timeout(READ_TIMEOUT, spi.transfer_in_place(&mut buf))
+        .await
+        .map_err(|_| ImuError::Timeout)?
+        .map_err(|_| ImuError::Bus)?;
+    // buf[n] = register 0x10 + n - 1
+    Ok([buf[1], buf[2], buf[6], buf[8]])
+}
+
 /// SPI read command for OUT_TEMP_L (0x20): bit 7 set = read.
 const BURST_CMD: u8 = 0x80 | 0x20;
 /// Command byte + 14 data bytes (temp, gyro XYZ, accel XYZ).

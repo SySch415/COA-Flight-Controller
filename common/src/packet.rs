@@ -508,4 +508,87 @@ mod tests {
         let (f, n) = raw_frame(&[TYPE_SAMPLE, 1, 2, 3]);
         assert_eq!(decode(&f[..n - 1]), Err(DecodeError::Length));
     }
+
+    fn encode_cmd(c: Command) -> [u8; CMD_FRAME_LEN] {
+        let mut f = [0u8; CMD_FRAME_LEN];
+        assert_eq!(encode_command(c, &mut f), CMD_FRAME_LEN);
+        f
+    }
+
+    #[test]
+    fn command_known_frames() {
+        // Pinned for tools/stream.py.
+        assert_eq!(encode_cmd(Command::Erase), [0x04, 0x10, 0xC1, 0xF3, 0x00]);
+        assert_eq!(encode_cmd(Command::Start), [0x04, 0x11, 0xE0, 0xE3, 0x00]);
+    }
+
+    #[test]
+    fn command_roundtrip() {
+        for c in [Command::Erase, Command::Start] {
+            let f = encode_cmd(c);
+            assert_eq!(decode_command(&f[..CMD_FRAME_LEN - 1]), Ok(c));
+        }
+    }
+
+    #[test]
+    fn command_bit_flip_is_rejected() {
+        // 0x10 ^ 0x01 = CMD_START: a flipped erase must not become a start.
+        let mut f = encode_cmd(Command::Erase);
+        f[1] ^= 0x01;
+        assert_eq!(
+            decode_command(&f[..CMD_FRAME_LEN - 1]),
+            Err(DecodeError::Crc)
+        );
+    }
+
+    #[test]
+    fn command_unknown_type_is_reported() {
+        for t in [0x7F, TYPE_SAMPLE, TYPE_STATUS] {
+            let (f, n) = raw_frame(&[t]);
+            assert_eq!(
+                decode_command(&f[..n - 1]),
+                Err(DecodeError::UnknownType(t))
+            );
+        }
+    }
+
+    #[test]
+    fn command_rejects_stream_frame() {
+        let mut f = [0u8; STATUS_FRAME_LEN];
+        let n = encode_status(&status(), &mut f);
+        assert_eq!(decode_command(&f[..n - 1]), Err(DecodeError::Cobs));
+    }
+
+    #[test]
+    fn command_wrong_length_is_rejected() {
+        let (f, n) = raw_frame(&[]); // CRC only, no type
+        assert_eq!(decode_command(&f[..n - 1]), Err(DecodeError::Length));
+        assert_eq!(decode_command(&[]), Err(DecodeError::Length));
+        // Valid CRC, but a body: longer than the decode buffer.
+        let (f, n) = raw_frame(&[CMD_ERASE, 0x00]);
+        assert_eq!(decode_command(&f[..n - 1]), Err(DecodeError::Cobs));
+    }
+
+    #[test]
+    fn command_garbage_never_panics() {
+        // Every input up to 2 bytes, then pseudo-random 3..=8 byte inputs.
+        for a in 0..=255u8 {
+            let _ = decode_command(&[a]);
+            for b in 0..=255u8 {
+                let _ = decode_command(&[a, b]);
+            }
+        }
+        let mut x: u32 = 1;
+        for _ in 0..100_000 {
+            let mut buf = [0u8; 8];
+            for v in &mut buf {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); // LCG
+                *v = (x >> 24) as u8;
+            }
+            let len = 3 + (x as usize % 6);
+            if decode_command(&buf[..len]).is_ok() {
+                assert_eq!(buf[..len].len(), CMD_FRAME_LEN - 1);
+            }
+        }
+    }
 }

@@ -227,7 +227,8 @@ impl Board {
             uart_cfg,   // config
         ));
         let (stream_tx, rx) = uart.split();
-        let rx_buf = defmt::unwrap!(cortex_m::singleton!(: [u8; CMD_RX_BUF_LEN] = [0; CMD_RX_BUF_LEN]));
+        let rx_buf =
+            defmt::unwrap!(cortex_m::singleton!(: [u8; CMD_RX_BUF_LEN] = [0; CMD_RX_BUF_LEN]));
         let cmd_rx = rx.into_ring_buffered(rx_buf);
 
         Self {

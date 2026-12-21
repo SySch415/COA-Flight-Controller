@@ -3,6 +3,7 @@
 
 mod baro;
 mod board;
+mod cmd;
 mod imu;
 #[cfg(feature = "load-test")]
 mod load;
@@ -55,6 +56,10 @@ async fn main(spawner: Spawner) {
 
     // stream tx to p3
     interrupt::DMA1_STREAM3.set_priority(Priority::P3);
+
+    // cmd rx (USART3 + DMA) to p3
+    interrupt::USART3.set_priority(Priority::P3);
+    interrupt::DMA1_STREAM1.set_priority(Priority::P3);
 
     let mut cp = cortex_m::Peripherals::take().unwrap();
     // I-cache only for now
@@ -198,6 +203,7 @@ async fn main(spawner: Spawner) {
     // Thread mode, same executor as main.
     spawner.spawn(unwrap!(stream::stream_task(board.stream_tx, freq_fine)));
     spawner.spawn(unwrap!(logger::logger_task()));
+    spawner.spawn(unwrap!(cmd::cmd_task(board.cmd_rx)));
 
     // dummy cpu load
     #[cfg(feature = "load-test")]

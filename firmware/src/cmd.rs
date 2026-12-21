@@ -1,7 +1,9 @@
 //! Commands from the PC on USART3 RX: deframe, decode, hand to the logger.
 
-use defmt::{Debug2Format, info, warn};
+use defmt::{Debug2Format, warn};
 use embassy_stm32::usart::RingBufferedUartRx;
+
+use crate::logger;
 const FRAME_MAX: usize = 16;
 
 #[embassy_executor::task]
@@ -19,9 +21,12 @@ pub async fn cmd_task(mut rx: RingBufferedUartRx<'static>) {
                         0x00 => {
                             match (len, overflow) {
                                 (0, _) => {}
-                                (_, true) => warn!("Oversized frame"),
+                                (_, true) => warn!("CMD: Oversized frame"),
                                 (_, _) => match common::packet::decode_command(&frame[..len]) {
-                                    Ok(c) => info!("CMD: {}", Debug2Format(&c)),
+                                    Ok(c) => match logger::COMMANDS.try_send(c) {
+                                        Ok(()) => (),
+                                        Err(_) => warn!("CMD: dropped, fifo full"),
+                                    },
                                     Err(e) => warn!("CMD: bad frame -- {}", Debug2Format(&e)),
                                 },
                             }

@@ -166,16 +166,28 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    if nor_ok && let Some(h) = &header {
+    let boot = if nor_ok && let Some(h) = &header {
         match logger::boot_state(&mut nor, h).await {
-            Ok(log::LogState::Ready { end }) => info!("NOR: log ready, page end {}", end),
-            Ok(log::LogState::Full) => info!("NOR: log full"),
-            Ok(log::LogState::NeedsErase(r)) => {
-                warn!("NOR: log needs erase -- {}", Debug2Format(&r))
+            Ok(s @ log::LogState::Ready { end }) => {
+                info!("NOR: log ready, page end {}", end);
+                Some(s)
             }
-            Err(e) => error!("NOR: Read Failed: {}", Debug2Format(&e)),
+            Ok(s @ log::LogState::Full) => {
+                info!("NOR: log full");
+                Some(s)
+            }
+            Ok(s @ log::LogState::NeedsErase(r)) => {
+                warn!("NOR: log needs erase -- {}", Debug2Format(&r));
+                Some(s)
+            }
+            Err(e) => {
+                error!("NOR: Read Failed: {}", Debug2Format(&e));
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
 
     match with_timeout(
         Duration::from_millis(60),
@@ -202,7 +214,7 @@ async fn main(spawner: Spawner) {
     // Consumer first, so the channel is drained from the first sample.
     // Thread mode, same executor as main.
     spawner.spawn(unwrap!(stream::stream_task(board.stream_tx, freq_fine)));
-    spawner.spawn(unwrap!(logger::logger_task()));
+    spawner.spawn(unwrap!(logger::logger_task(nor, header, boot)));
     spawner.spawn(unwrap!(cmd::cmd_task(board.cmd_rx)));
 
     // dummy cpu load

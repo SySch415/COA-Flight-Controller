@@ -65,7 +65,6 @@ bind_interrupts!(struct Irqs {
     USART3 => usart::InterruptHandler<peripherals::USART3>;
 });
 
-/// Command RX ring buffer. Commands are 5 bytes; this covers bursts of junk between reads.
 const CMD_RX_BUF_LEN: usize = 64;
 
 pub const STREAM_BAUD: u32 = 921_600;
@@ -110,7 +109,7 @@ pub struct Board {
     pub t_alarm: Output<'static>,
     /// Sample stream to the PC: USART3 TX -> ST-LINK virtual COM port.
     pub stream_tx: UartTx<'static, Async>,
-    /// Commands from the PC: ST-LINK virtual COM port -> USART3 RX, DMA ring buffer.
+    /// USART3 RX from the ST-LINK virtual COM port.
     pub cmd_rx: RingBufferedUartRx<'static>,
 }
 

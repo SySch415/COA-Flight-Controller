@@ -158,7 +158,7 @@ impl<SPI: SpiDevice> W25q<SPI> {
         self.spi.write(&[CMD_CHIP_ERASE]).await.map_err(Error::Spi)
     }
 
-    /// One SR1 read. A missing chip reads 0xFF: busy forever, so callers need a deadline.
+    /// A missing chip reads 0xFF, i.e. busy forever.
     pub async fn busy(&mut self) -> Result<bool, Error<SPI::Error>> {
         Ok(self.read_reg(CMD_READ_SR1).await? & SR1_BUSY != 0)
     }
@@ -411,7 +411,6 @@ mod tests {
 
     #[test]
     fn chip_erase_refused_while_busy() {
-        // No C7h goes out if write enable fails.
         let r = with_dev(&write_enable(SR1_WEL | SR1_BUSY), async |d| {
             d.chip_erase().await
         });
@@ -429,6 +428,6 @@ mod tests {
         let r = with_dev(&expect, async |d| {
             [d.busy().await, d.busy().await, d.busy().await]
         });
-        assert_eq!(r, [Ok(true), Ok(false), Ok(true)]); // 0xFF: missing chip reads busy
+        assert_eq!(r, [Ok(true), Ok(false), Ok(true)]);
     }
 }

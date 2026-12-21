@@ -1,13 +1,17 @@
 //! Sample channels into the logger. Producers: imu_task (P1), baro_task (P2). Consumer: logger_task (thread mode).
 
+use common::packet::Command;
 use common::w25q::{Error, PAGE_CNT, PAGE_LEN, W25q};
 use common::{BaroSample, ImuSample, QueueStats};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use defmt::{Debug2Format, info};
+use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, PanicRawMutex};
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, with_timeout};
 use embedded_hal_async::spi::SpiDevice;
 
 use common::log;
+
+use crate::board::NorSpi;
 
 /// ≈ 68 ms at 945 Hz.
 const IMU_DEPTH: usize = 64;
@@ -20,6 +24,8 @@ const IMU_TIMEOUT: Duration = Duration::from_millis(5);
 pub static IMU: Queue<ImuSample, IMU_DEPTH> = Queue::new();
 
 pub static BARO: Queue<BaroSample, BARO_DEPTH> = Queue::new();
+
+pub static COMMANDS: Channel<PanicRawMutex, Command, 4> = Channel::new();
 
 pub struct Queue<T, const N: usize> {
     ch: Channel<CriticalSectionRawMutex, T, N>,
@@ -71,9 +77,14 @@ pub async fn boot_state<SPI: SpiDevice>(
     Ok(log::classify(&page, end, PAGE_CNT, current))
 }
 
-/// Drains both channels and counts seq gaps. Becomes the NOR logger in step 5b.
+/// Drains both channels and counts seq gaps;
+/// `header`: None if a config read-back failed. `boot`: None if the NOR is unusable.
 #[embassy_executor::task]
-pub async fn logger_task() {
+pub async fn logger_task(
+    _nor: W25q<NorSpi>,
+    _header: Option<log::Header>,
+    _boot: Option<log::LogState>,
+) {
     let mut prev_imu = None;
     let mut prev_baro = None;
 
@@ -84,6 +95,10 @@ pub async fn logger_task() {
         }
         while let Some(s) = BARO.try_receive() {
             BARO.stats.record_recv(&mut prev_baro, &s);
+        }
+
+        if let Ok(cmd) = COMMANDS.try_receive() {
+            info!("LOG: cmd {}", Debug2Format(&cmd));
         }
     }
 }

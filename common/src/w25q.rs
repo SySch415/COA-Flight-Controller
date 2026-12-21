@@ -11,6 +11,7 @@ const CMD_WRITE_ENABLE: u8 = 0x06;
 const CMD_READ_DATA: u8 = 0x03;
 const CMD_PAGE_PROGRAM: u8 = 0x02;
 const CMD_SECTOR_ERASE: u8 = 0x20;
+const CMD_CHIP_ERASE: u8 = 0xC7;
 
 pub const PAGE_LEN: usize = 256;
 pub const SECTOR_LEN: u32 = 4096;
@@ -150,8 +151,19 @@ impl<SPI: SpiDevice> W25q<SPI> {
             .map_err(Error::Spi)
     }
 
-    /// Polls BUSY in separate short transactions, `poll_us` apart. Gives up
-    /// after `max_polls`: a missing chip reads 0xFF, which is busy forever.
+    /// Starts erasing the whole chip and returns; poll with `busy`.
+    /// The chip ignores it if any block is protected.
+    pub async fn chip_erase(&mut self) -> Result<(), Error<SPI::Error>> {
+        self.write_enable().await?;
+        self.spi.write(&[CMD_CHIP_ERASE]).await.map_err(Error::Spi)
+    }
+
+    /// One SR1 read. A missing chip reads 0xFF: busy forever, so callers need a deadline.
+    pub async fn busy(&mut self) -> Result<bool, Error<SPI::Error>> {
+        Ok(self.read_reg(CMD_READ_SR1).await? & SR1_BUSY != 0)
+    }
+
+    /// Polls BUSY in separate short transactions, `poll_us` apart.
     pub async fn wait_ready(
         &mut self,
         delay: &mut impl DelayNs,
@@ -388,5 +400,35 @@ mod tests {
             d.wait_ready(&mut NoopDelay::new(), 100, 2).await
         });
         assert_eq!(r, Err(Error::Timeout(0xFF)));
+    }
+
+    #[test]
+    fn chip_erase_bytes() {
+        let expect = [write_enable(SR1_WEL), wr(&[CMD_CHIP_ERASE])].concat();
+        let r = with_dev(&expect, async |d| d.chip_erase().await);
+        assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn chip_erase_refused_while_busy() {
+        // No C7h goes out if write enable fails.
+        let r = with_dev(&write_enable(SR1_WEL | SR1_BUSY), async |d| {
+            d.chip_erase().await
+        });
+        assert_eq!(r, Err(Error::WriteEnable(0x03)));
+    }
+
+    #[test]
+    fn busy_is_one_sr1_read() {
+        let expect = [
+            rd(CMD_READ_SR1, &[0x03]),
+            rd(CMD_READ_SR1, &[0x00]),
+            rd(CMD_READ_SR1, &[0xFF]),
+        ]
+        .concat();
+        let r = with_dev(&expect, async |d| {
+            [d.busy().await, d.busy().await, d.busy().await]
+        });
+        assert_eq!(r, [Ok(true), Ok(false), Ok(true)]); // 0xFF: missing chip reads busy
     }
 }

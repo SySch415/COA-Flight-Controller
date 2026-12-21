@@ -163,11 +163,13 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 
 - **Path:** PC → ST-LINK VCP → USART3 RX (PD9), ring-buffered DMA (DMA1 stream 1, req 4). `cmd_task` deframes and sends a `Command` on a channel; `logger_task` owns `nor`, header and `LogState` and executes. One owner per peripheral, no mutex.
 - **Frame:** same as the stream: `COBS(type + body + CRC16) + 0x00`. One type byte per command, no body. CRC so line noise can't trigger an erase.
-- **erase:** allowed when not logging and the header is `Some`. Chip erase (~40 s typ, DS max to confirm), BUSY polled every ~100 ms with a timeout (`Timer` is fine here: idle only, never during a measured run), then header → page 0, read back, `classify` → `Ready { end: 1 }`. Chip erase, not erase-to-end: `find_end` can't see data beyond a hole (the 3b data at page 4656).
+- **erase:** allowed when not logging and the header is `Some`. Chip erase (tCE 40 s typ / 200 s max, DS), non-blocking: `logger_task` keeps draining; `busy()` checked on IMU arrivals every 100 ms against `Instant::now()` (a blocking wait would fill the IMU queue in ~68 ms), 250 s deadline → `NeedsErase`. Then header → page 0, `wait_ready` (≤ 3 ms), `boot_state` → `Ready { end: 1 }`, else `NeedsErase`. Chip erase, not erase-to-end: `find_end` can't see data beyond a hole (the 3b data at page 4656).
 - **start:** allowed only from `Ready`; state → logging from `end`. Writing comes in 5b3.
 - **Replies:** in the 1 Hz status frame (log state, end page, last command + result); `stream_task` keeps sole ownership of TX.
 - **Host:** `stream.py --send erase|start`. One process owns the port. Confirm prompt for erase on the host only.
 - **Steps:** a) `common` command frame + tests; b) USART3 split, RX ring buffer, `cmd_task`; c) `logger_task` takes over `nor`/header/state, erase + start; d) status fields; e) `stream.py --send`; f) hardware check (erase, reboot → `Ready { end: 1 }`, start).
+- **Status:** a–c done. Hardware (2026-12-20, `printf` frames): start before erase rejected; erase ~40 s, 0 IMU/baro drops during it; second erase while erasing rejected; start → `Logging`.
+- **Reboot for checks:** `probe-rs run --preverify` (skips flashing if unchanged) or RESET with no probe attached. RESET under `probe-rs attach` leaves the core halted (reset vector catch); USB replug clears it.
 
 ## Carry forward
 

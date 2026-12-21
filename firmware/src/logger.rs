@@ -3,13 +3,13 @@
 use common::packet::Command;
 use common::w25q::{Error, PAGE_CNT, PAGE_LEN, W25q};
 use common::{BaroSample, ImuSample, QueueStats};
-use defmt::{Debug2Format, info};
+use defmt::{Debug2Format, error, info, warn};
 use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, PanicRawMutex};
 use embassy_sync::channel::Channel;
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Delay, Duration, Instant, with_timeout};
 use embedded_hal_async::spi::SpiDevice;
 
-use common::log;
+use common::log::{self, LogState};
 
 use crate::board::NorSpi;
 
@@ -55,6 +55,106 @@ impl<T, const N: usize> Queue<T, N> {
     }
 }
 
+#[derive(Clone, Copy, defmt::Format)]
+enum State {
+    Unavailable,
+    NeedsErase,
+    Ready {
+        end: u32,
+    },
+    Full,
+    Erasing {
+        deadline: Instant,
+        next_poll: Instant,
+    },
+    Logging {
+        page: u32,
+    },
+}
+
+struct Logger {
+    nor: W25q<NorSpi>,
+    header: Option<log::Header>,
+    state: State,
+}
+
+impl Logger {
+    async fn handle(&mut self, cmd: Command) {
+        match (cmd, self.state) {
+            (Command::Erase, State::Ready { .. } | State::NeedsErase | State::Full) => {
+                match self.nor.chip_erase().await {
+                    Ok(()) => {
+                        self.state = State::Erasing {
+                            deadline: Instant::now() + Duration::from_secs(250),
+                            next_poll: Instant::now() + Duration::from_millis(100),
+                        };
+                        info!("LOG: Erasing")
+                    }
+                    Err(e) => error!("LOG: Erase error -- {}", Debug2Format(&e)),
+                }
+            }
+            (Command::Start, State::Ready { end }) => {
+                self.state = State::Logging { page: end };
+                info!("LOG: Logging")
+            }
+            (c, s) => warn!("LOG: {} rejected in state {} ", Debug2Format(&c), s),
+        };
+    }
+
+    async fn erase_step(&mut self) {
+        let State::Erasing {
+            deadline,
+            next_poll,
+        } = self.state
+        else {
+            return;
+        };
+
+        if Instant::now() < next_poll {
+            return;
+        }
+
+        match self.nor.busy().await {
+            Ok(true) => {
+                if Instant::now() > deadline {
+                    self.state = State::NeedsErase;
+                    error!("LOG: error -- past deadline");
+                } else {
+                    self.state = State::Erasing {
+                        deadline,
+                        next_poll: next_poll + Duration::from_millis(100),
+                    };
+                }
+            }
+            Ok(false) => {
+                let Some(h) = self.header else {
+                    self.state = State::NeedsErase;
+                    error!("LOG: no header to write");
+                    return;
+                };
+                match write_header(&mut self.nor, &h).await {
+                    Ok(log::LogState::Ready { end: 1 }) => {
+                        self.state = State::Ready { end: 1 };
+                        info!("LOG: Erased");
+                    }
+                    Ok(s) => {
+                        self.state = State::NeedsErase;
+                        error!("LOG: header check failed -- {}", Debug2Format(&s));
+                    }
+                    Err(e) => {
+                        self.state = State::NeedsErase;
+                        error!("LOG: header write error -- {}", Debug2Format(&e));
+                    }
+                }
+            }
+            Err(e) => {
+                self.state = State::NeedsErase;
+                error!("LOG: error -- {}", Debug2Format(&e));
+            }
+        }
+    }
+}
+
 pub async fn find_end<SPI: SpiDevice>(nor: &mut W25q<SPI>) -> Result<u32, Error<SPI::Error>> {
     let mut s = log::Search::new(PAGE_CNT);
     let mut buf = [0u8; PAGE_LEN];
@@ -77,16 +177,37 @@ pub async fn boot_state<SPI: SpiDevice>(
     Ok(log::classify(&page, end, PAGE_CNT, current))
 }
 
+async fn write_header<SPI: SpiDevice>(
+    nor: &mut W25q<SPI>,
+    h: &log::Header,
+) -> Result<log::LogState, Error<SPI::Error>> {
+    nor.page_program(0, &h.encode()).await?;
+    nor.wait_ready(&mut Delay, 100, 50).await?;
+    boot_state(nor, h).await
+}
+
 /// Drains both channels and counts seq gaps;
 /// `header`: None if a config read-back failed. `boot`: None if the NOR is unusable.
 #[embassy_executor::task]
 pub async fn logger_task(
-    _nor: W25q<NorSpi>,
-    _header: Option<log::Header>,
-    _boot: Option<log::LogState>,
+    main_nor: W25q<NorSpi>,
+    main_header: Option<log::Header>,
+    main_boot: Option<log::LogState>,
 ) {
     let mut prev_imu = None;
     let mut prev_baro = None;
+    let init_state = match (main_header, main_boot) {
+        (Some(_), Some(LogState::Ready { end })) => State::Ready { end },
+        (Some(_), Some(LogState::Full)) => State::Full,
+        (Some(_), Some(LogState::NeedsErase(_))) => State::NeedsErase,
+        (_, _) => State::Unavailable,
+    };
+
+    let mut logger = Logger {
+        nor: main_nor,
+        header: main_header,
+        state: init_state,
+    };
 
     loop {
         // IMU paces the loop; baro is drained alongside.
@@ -98,7 +219,8 @@ pub async fn logger_task(
         }
 
         if let Ok(cmd) = COMMANDS.try_receive() {
-            info!("LOG: cmd {}", Debug2Format(&cmd));
+            logger.handle(cmd).await;
         }
+        logger.erase_step().await;
     }
 }

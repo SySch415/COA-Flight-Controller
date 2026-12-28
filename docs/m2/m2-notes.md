@@ -15,9 +15,9 @@ In progress.
 | 5a   | `BaroSample`, `QueueStats`; IMU (64) and baro (8) channels in `logger.rs`; IMU tap + baro send; drain task counting seq gaps         | Done (timing pass)         |
 | 5b1  | End-of-log binary search (`log::Search`, `logger::find_end`)                                                                         | Done                       |
 | 5b2  | Header contents (git hash via `build.rs`, IMU/baro config read back); boot state from header + end                                   | Done                       |
-| 5c1  | Commands on USART3 RX: erase (writes header last) / start; logging stopped after any reset                                           |                            |
 | 5b3  | Logger: records → page buffer → NOR page program; NOR polled on IMU arrivals, no `Timer` loop                                        |                            |
 | 5b4  | Flash-full stop, error events, program deadline                                                                                      |                            |
+| 5c1  | Commands on USART3 RX: erase (writes header last) / start; logging stopped after any reset                                           | Done                       |
 | 5c2  | Commands: stop / dump                                                                                                                |                            |
 | 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) | Done                       |
 | 6    | Rust dump tool in `tools/`                                                                                                           |                            |
@@ -150,12 +150,12 @@ hwm 1 is the floor: measured right after a successful send, and the drain emptie
 
 Rule: an IRQ's priority matches the task it wakes. Embassy sets every DMA IRQ to P0 by default; NOR and stream TX had kept it.
 
-| Priority | IRQs |
-| -------- | ---- |
-| P0 | IMU: EXTI15_10, DMA2 S2/S3 |
-| P1 | IMU executor (UART4) |
-| P2 | Baro: EXTI4, DMA2 S0/S1; baro executor (UART5) |
-| P3 | NOR SPI3 DMA1 S0/S5, stream TX DMA1 S3, cmd RX (USART3, DMA1 S1, step 5c1) |
+| Priority | IRQs                                                                       |
+| -------- | -------------------------------------------------------------------------- |
+| P0       | IMU: EXTI15_10, DMA2 S2/S3                                                 |
+| P1       | IMU executor (UART4)                                                       |
+| P2       | Baro: EXTI4, DMA2 S0/S1; baro executor (UART5)                             |
+| P3       | NOR SPI3 DMA1 S0/S5, stream TX DMA1 S3, cmd RX (USART3, DMA1 S1, step 5c1) |
 
 Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow wakes (4 in the 160–180 µs baro-deadline cluster, 2 background), INT1 → read end max 36.46 µs. No regression. Background outliers unchanged, so stream TX at P0 is unlikely to be their cause. NOR change gets its real test under page programs (5b3).
 
@@ -168,8 +168,9 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **Replies:** in the 1 Hz status frame (log state, end page, last command + result); `stream_task` keeps sole ownership of TX.
 - **Host:** `stream.py --send erase|start`. One process owns the port. Confirm prompt for erase on the host only.
 - **Steps:** a) `common` command frame + tests; b) USART3 split, RX ring buffer, `cmd_task`; c) `logger_task` takes over `nor`/header/state, erase + start; d) status fields; e) `stream.py --send`; f) hardware check (erase, reboot → `Ready { end: 1 }`, start).
-- **Status:** a–d done. Hardware (2026-12-20, `printf` frames): start before erase rejected; erase ~40 s, 0 IMU/baro drops during it; second erase while erasing rejected; start → `Logging`.
+- **Status:** a–f done. Hardware (2026-12-20, `printf` frames): start before erase rejected; erase ~40 s, 0 IMU/baro drops during it; second erase while erasing rejected; start → `Logging`.
 - **d) status fields (2026-12-28):** `log_state` u8, `log_page` u32, `cmd_count` u8 (wraps), `last_cmd` u8, `last_result` u8 (none/pending/ok/rejected/error) appended; body 61 → 69 B. `logger_task` publishes to atomics every pass. `stream.py` prints `log: <state>, page N, cmd #n <cmd> -> <result>`. Hardware: erase pending → ok, start ok, repeat start rejected.
+- **e) `stream.py --send erase|start` (2026-12-28):** sends once on the first status frame after warm-up; prints `CMD #n <cmd> -> <result> (log <state>)` on change; `NO REPLY` (exit 1) if `cmd_count` doesn't move in 3 s. Erase asks for confirmation (`--yes` skips). Hardware: erase rejected while logging (by design, no stop until 5c2; RESET returns to ready), accepted from ready → pending, 0 gaps/drops.
 - **Probe-induced gaps (2026-12-28):** with probe-rs attached, 2 late IMU reads in ~200 s (805 µs; 1.86 ms, one DRDY edge lost) plus one on probe-rs exit (core halt). 5 min without probe, erase + start included: 283,577 samples, 0 gaps, max dt 1060 µs. Timing and acceptance runs are done without a probe attached.
 - **Reboot for checks:** `probe-rs run --preverify` (skips flashing if unchanged) or RESET with no probe attached. RESET under `probe-rs attach` leaves the core halted (reset vector catch); USB replug clears it.
 

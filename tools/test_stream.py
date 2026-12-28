@@ -3,12 +3,17 @@
 import pytest
 
 from stream import (
+    REPLY_TIMEOUT,
     Checker,
     DecodeError,
+    Sender,
+    cmd_event,
     cobs_decode,
+    cobs_encode,
     crc16,
     decode,
     decode_sample,
+    encode_command,
     log_summary,
 )
 
@@ -188,3 +193,46 @@ def test_log_summary_unknown_codes_print_hex():
     _, st = decode(STATUS_FRAME)
     st = {**st, "log_state": 9, "last_cmd": 0x7F, "last_result": 8}
     assert log_summary(st) == "log: 0x09, page 74565, cmd #7 0x7f -> 0x08"
+
+
+def test_encode_command_matches_rust_frames():
+    # common::packet command_known_frames, plus the leading resync 0x00.
+    assert encode_command("erase") == bytes.fromhex("00 04 10 c1 f3 00")
+    assert encode_command("start") == bytes.fromhex("00 04 11 e0 e3 00")
+
+
+def test_cobs_encode_roundtrip():
+    for data in [b"", b"\x00", b"\x11\x22\x00\x33", b"\x00\x00", bytes(range(1, 200))]:
+        assert cobs_decode(cobs_encode(data)) == data
+        assert 0 not in cobs_encode(data)
+
+
+def test_cmd_event_only_on_change():
+    _, st = decode(STATUS_FRAME)
+    assert cmd_event(None, st) is None
+    assert cmd_event(st, st) is None
+    pending = {**st, "last_cmd": 0x10, "last_result": 1, "log_state": 4}
+    done = {**pending, "last_result": 2, "log_state": 2}
+    assert cmd_event(pending, done) == "CMD #7 erase -> ok (log ready)"
+
+
+def test_sender_sends_once_and_sees_reply():
+    sent = []
+    _, st = decode(STATUS_FRAME)
+    s = Sender("start", sent.append)
+    assert s.on_status(st, 0.0) == "SENT start"
+    assert s.on_status(st, 1.0) is None
+    assert sent == [encode_command("start")]
+    assert not s.replied
+    s.on_status({**st, "cmd_count": st["cmd_count"] + 1}, 2.0)
+    assert s.replied
+    assert s.check_timeout(10.0) is None
+
+
+def test_sender_reports_lost_command_once():
+    _, st = decode(STATUS_FRAME)
+    s = Sender("erase", lambda b: None)
+    s.on_status(st, 0.0)
+    assert s.check_timeout(REPLY_TIMEOUT - 0.1) is None
+    assert s.check_timeout(REPLY_TIMEOUT + 0.1).startswith("NO REPLY to erase")
+    assert s.check_timeout(REPLY_TIMEOUT + 5) is None

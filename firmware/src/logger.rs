@@ -11,7 +11,7 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Delay, Duration, Instant, with_timeout};
 use embedded_hal_async::spi::SpiDevice;
 
-use common::log::{self, LogState};
+use common::log::{self, LogState, Record};
 
 use crate::board::NorSpi;
 
@@ -87,6 +87,7 @@ struct Logger {
     last_cmd: u8,
     cmd_count: u8,
     last_result: u8,
+    buf: log::Page,
 }
 
 impl Logger {
@@ -114,6 +115,7 @@ impl Logger {
             }
             (Command::Start, State::Ready { end }) => {
                 self.last_result = packet::RESULT_OK;
+                self.buf.clear();
                 self.state = State::Logging { page: end };
                 info!("LOG: Logging")
             }
@@ -184,6 +186,30 @@ impl Logger {
         }
     }
 
+    /// Writes `buf` to `page`. The previous program normally finished ~7 ms ago,
+    /// so the bounded wait only waits if the chip is failing.
+    async fn flush(&mut self, page: u32) {
+        let res = async {
+            self.nor.wait_ready(&mut Delay, 100, 50).await?;
+            self.nor
+                .page_program(page * PAGE_LEN as u32, self.buf.bytes())
+                .await
+        }
+        .await;
+        self.buf.clear();
+        match res {
+            Ok(()) if page + 1 == PAGE_CNT => {
+                self.state = State::Full;
+                info!("LOG: Full");
+            }
+            Ok(()) => self.state = State::Logging { page: page + 1 },
+            Err(e) => {
+                self.state = State::Unavailable;
+                error!("LOG: page {} program error -- {}", page, Debug2Format(&e));
+            }
+        }
+    }
+
     fn publish(&self) {
         let (code, page) = match self.state {
             State::Ready { end } => (packet::LOG_STATE_READY, end),
@@ -199,6 +225,17 @@ impl Logger {
         CMD_CNT.store(self.cmd_count, Ordering::Relaxed);
         LAST_CMD.store(self.last_cmd, Ordering::Relaxed);
         LAST_RESULT.store(self.last_result, Ordering::Relaxed);
+    }
+
+    async fn log(&mut self, rec: Record) {
+        let State::Logging { page } = self.state else {
+            return;
+        };
+
+        if !self.buf.push(&rec) {
+            self.flush(page).await;
+            self.buf.push(&rec);
+        }
     }
 }
 
@@ -257,15 +294,18 @@ pub async fn logger_task(
         last_cmd: 0,
         cmd_count: 0,
         last_result: packet::RESULT_NONE,
+        buf: log::Page::new(),
     };
 
     loop {
         // IMU paces the loop; baro is drained alongside.
         if let Ok(s) = with_timeout(IMU_TIMEOUT, IMU.receive()).await {
             IMU.stats.record_recv(&mut prev_imu, &s);
+            logger.log(Record::from_imu(&s)).await;
         }
         while let Some(s) = BARO.try_receive() {
             BARO.stats.record_recv(&mut prev_baro, &s);
+            logger.log(Record::from_baro(&s)).await;
         }
 
         if let Ok(cmd) = COMMANDS.try_receive() {

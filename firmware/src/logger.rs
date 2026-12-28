@@ -254,9 +254,9 @@ pub async fn logger_task(
         nor: main_nor,
         header: main_header,
         state: init_state,
-        last_cmd: 0,
-        cmd_count: 0,
-        last_result: 0,
+        last_cmd: packet::RESULT_NONE,
+        cmd_count: packet::RESULT_NONE,
+        last_result: packet::RESULT_NONE,
     };
 
     loop {

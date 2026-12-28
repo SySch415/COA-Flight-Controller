@@ -91,9 +91,12 @@ struct Logger {
 
 impl Logger {
     async fn handle(&mut self, cmd: Command) {
+        self.last_cmd = match cmd {
+            Command::Erase => packet::CMD_ERASE,
+            Command::Start => packet::CMD_START,
+        };
         match (cmd, self.state) {
             (Command::Erase, State::Ready { .. } | State::NeedsErase | State::Full) => {
-                self.last_cmd = packet::CMD_ERASE;
                 match self.nor.chip_erase().await {
                     Ok(()) => {
                         self.last_result = packet::RESULT_PENDING;
@@ -110,7 +113,6 @@ impl Logger {
                 }
             }
             (Command::Start, State::Ready { end }) => {
-                self.last_cmd = packet::CMD_START;
                 self.last_result = packet::RESULT_OK;
                 self.state = State::Logging { page: end };
                 info!("LOG: Logging")
@@ -120,7 +122,7 @@ impl Logger {
                 warn!("LOG: {} rejected in state {} ", Debug2Format(&c), s)
             }
         };
-        self.cmd_count += 1;
+        self.cmd_count = self.cmd_count.wrapping_add(1);
     }
 
     async fn erase_step(&mut self) {

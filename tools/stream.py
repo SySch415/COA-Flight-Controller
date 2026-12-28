@@ -23,8 +23,8 @@ TYPE_SAMPLE = 0x01
 TYPE_STATUS = 0x02
 # type, seq, t_us (low 32 bits), temp, gyro xyz, accel xyz, crc
 SAMPLE = struct.Struct("<BIIh3h3hH")
-# type, 15 × u32, freq_fine i8, crc
-STATUS = struct.Struct("<B15IbH")
+# type, 15 × u32, freq_fine i8, log_state u8, log_page u32, cmd_count, last_cmd, last_result u8, crc
+STATUS = struct.Struct("<B15IbBIBBBH")
 STATUS_FIELDS = (
     "t_us",
     "int1_edges",
@@ -42,7 +42,16 @@ STATUS_FIELDS = (
     "log_baro_hwm",
     "log_baro_gaps",
     "freq_fine",
+    "log_state",
+    "log_page",
+    "cmd_count",
+    "last_cmd",
+    "last_result",
 )
+# common/src/packet.rs LOG_STATE_*, CMD_*, RESULT_*.
+LOG_STATES = ("unavailable", "needs erase", "ready", "full", "erasing", "logging")
+COMMANDS = {0x10: "erase", 0x11: "start"}
+RESULTS = ("none", "pending", "ok", "rejected", "error")
 # Any increase during a run fails it.
 FAULT_COUNTERS = (
     "int1_timeouts",
@@ -134,6 +143,26 @@ def decode_sample(frame: bytes) -> dict:
 def odr_hz(freq_fine: int) -> float:
     """Same as common::odr_hz."""
     return 960.0 * (1.0 + 0.0013 * freq_fine)
+
+
+def name(table, code: int) -> str:
+    """Unknown codes print as hex instead of failing."""
+    try:
+        return table[code]
+    except (IndexError, KeyError):
+        return f"0x{code:02x}"
+
+
+def log_summary(st) -> str:
+    if st is None:
+        return "log: no status yet"
+    line = f"log: {name(LOG_STATES, st['log_state'])}, page {st['log_page']}"
+    if st["last_cmd"]:
+        line += (
+            f", cmd #{st['cmd_count']} {name(COMMANDS, st['last_cmd'])}"
+            f" -> {name(RESULTS, st['last_result'])}"
+        )
+    return line
 
 
 class Checker:
@@ -292,6 +321,7 @@ def run(read, checker: Checker, seconds, record, warmup):
                 flush=True,
             )
             print(f"    {checker.fw_summary()}", flush=True)
+            print(f"    {log_summary(checker.status_last)}", flush=True)
         if seconds and now - start >= seconds + warmup:
             break
 
@@ -331,6 +361,7 @@ def main():
             record.close()
     print("final: " + checker.summary())
     print("       " + checker.fw_summary())
+    print("       " + log_summary(checker.status_last))
     host_bad = checker.seq_gaps or checker.t_gaps or checker.errors
     fw_bad = any(checker.fw_faults().values())
     sys.exit(1 if (host_bad or fw_bad) else 0)

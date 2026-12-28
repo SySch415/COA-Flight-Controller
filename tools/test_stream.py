@@ -2,7 +2,15 @@
 
 import pytest
 
-from stream import Checker, DecodeError, cobs_decode, crc16, decode, decode_sample
+from stream import (
+    Checker,
+    DecodeError,
+    cobs_decode,
+    crc16,
+    decode,
+    decode_sample,
+    log_summary,
+)
 
 # Frames captured from the firmware (od dump, delimiter stripped).
 FRAME_A = bytes.fromhex(
@@ -18,7 +26,7 @@ FRAME_B = bytes.fromhex(
 STATUS_FRAME = bytes.fromhex(
     "08 02 ca 9e 29 02 f8 85 01 03 ff 05 01 01 01 01 01 02 03 01 01 01 01 01 01"
     " 01 01 01 01 02 53 01 01 03 23 04 01 02 01 01 01 02 0c 01 01 02 02 01 01 01"
-    " 01 01 01 02 03 01 01 02 01 01 01 04 f4 52 ef"
+    " 01 01 01 02 03 01 01 02 01 01 01 06 f4 05 45 23 01 06 07 11 02 53 0b"
 )
 
 
@@ -64,6 +72,11 @@ def test_decode_rust_status_frame():
         "log_baro_hwm": 3,
         "log_baro_gaps": 1,
         "freq_fine": -12,
+        "log_state": 5,
+        "log_page": 0x0001_2345,
+        "cmd_count": 7,
+        "last_cmd": 0x11,
+        "last_result": 2,
     }
 
 
@@ -158,3 +171,20 @@ def test_checker_unwraps_t_us():
     start = (1 << 32) - 5 * 1058
     feed(c, [(i, (start + i * 1058) & 0xFFFFFFFF) for i in range(30)])
     assert (c.t_gaps, c.dt_min, c.dt_max) == (0, 1058, 1058)
+
+
+def test_log_summary_names_state_and_result():
+    _, st = decode(STATUS_FRAME)
+    assert log_summary(st) == "log: logging, page 74565, cmd #7 start -> ok"
+
+
+def test_log_summary_before_any_command():
+    _, st = decode(STATUS_FRAME)
+    st = {**st, "log_state": 1, "log_page": 0, "cmd_count": 0, "last_cmd": 0, "last_result": 0}
+    assert log_summary(st) == "log: needs erase, page 0"
+
+
+def test_log_summary_unknown_codes_print_hex():
+    _, st = decode(STATUS_FRAME)
+    st = {**st, "log_state": 9, "last_cmd": 0x7F, "last_result": 8}
+    assert log_summary(st) == "log: 0x09, page 74565, cmd #7 0x7f -> 0x08"

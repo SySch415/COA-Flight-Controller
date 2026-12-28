@@ -1,6 +1,8 @@
 //! Sample channels into the logger. Producers: imu_task (P1), baro_task (P2). Consumer: logger_task (thread mode).
 
-use common::packet::Command;
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+use common::packet::{self, Command};
 use common::w25q::{Error, PAGE_CNT, PAGE_LEN, W25q};
 use common::{BaroSample, ImuSample, QueueStats};
 use defmt::{Debug2Format, error, info, warn};
@@ -26,6 +28,12 @@ pub static IMU: Queue<ImuSample, IMU_DEPTH> = Queue::new();
 pub static BARO: Queue<BaroSample, BARO_DEPTH> = Queue::new();
 
 pub static COMMANDS: Channel<PanicRawMutex, Command, 4> = Channel::new();
+
+pub static LOG_STATE: AtomicU8 = AtomicU8::new(0);
+pub static CMD_CNT: AtomicU8 = AtomicU8::new(0);
+pub static LAST_CMD: AtomicU8 = AtomicU8::new(0);
+pub static LAST_RESULT: AtomicU8 = AtomicU8::new(0);
+pub static LOG_PAGE: AtomicU32 = AtomicU32::new(0);
 
 pub struct Queue<T, const N: usize> {
     ch: Channel<CriticalSectionRawMutex, T, N>,
@@ -76,29 +84,43 @@ struct Logger {
     nor: W25q<NorSpi>,
     header: Option<log::Header>,
     state: State,
+    last_cmd: u8,
+    cmd_count: u8,
+    last_result: u8,
 }
 
 impl Logger {
     async fn handle(&mut self, cmd: Command) {
         match (cmd, self.state) {
             (Command::Erase, State::Ready { .. } | State::NeedsErase | State::Full) => {
+                self.last_cmd = packet::CMD_ERASE;
                 match self.nor.chip_erase().await {
                     Ok(()) => {
+                        self.last_result = packet::RESULT_PENDING;
                         self.state = State::Erasing {
                             deadline: Instant::now() + Duration::from_secs(250),
                             next_poll: Instant::now() + Duration::from_millis(100),
                         };
                         info!("LOG: Erasing")
                     }
-                    Err(e) => error!("LOG: Erase error -- {}", Debug2Format(&e)),
+                    Err(e) => {
+                        self.last_result = packet::RESULT_ERROR;
+                        error!("LOG: Erase error -- {}", Debug2Format(&e))
+                    }
                 }
             }
             (Command::Start, State::Ready { end }) => {
+                self.last_cmd = packet::CMD_START;
+                self.last_result = packet::RESULT_OK;
                 self.state = State::Logging { page: end };
                 info!("LOG: Logging")
             }
-            (c, s) => warn!("LOG: {} rejected in state {} ", Debug2Format(&c), s),
+            (c, s) => {
+                self.last_result = packet::RESULT_REJECTED;
+                warn!("LOG: {} rejected in state {} ", Debug2Format(&c), s)
+            }
         };
+        self.cmd_count += 1;
     }
 
     async fn erase_step(&mut self) {
@@ -117,6 +139,7 @@ impl Logger {
         match self.nor.busy().await {
             Ok(true) => {
                 if Instant::now() > deadline {
+                    self.last_result = packet::RESULT_ERROR;
                     self.state = State::NeedsErase;
                     error!("LOG: error -- past deadline");
                 } else {
@@ -129,29 +152,51 @@ impl Logger {
             Ok(false) => {
                 let Some(h) = self.header else {
                     self.state = State::NeedsErase;
+                    self.last_result = packet::RESULT_ERROR;
                     error!("LOG: no header to write");
                     return;
                 };
                 match write_header(&mut self.nor, &h).await {
                     Ok(log::LogState::Ready { end: 1 }) => {
+                        self.last_result = packet::RESULT_OK;
                         self.state = State::Ready { end: 1 };
                         info!("LOG: Erased");
                     }
                     Ok(s) => {
                         self.state = State::NeedsErase;
+                        self.last_result = packet::RESULT_ERROR;
                         error!("LOG: header check failed -- {}", Debug2Format(&s));
                     }
                     Err(e) => {
                         self.state = State::NeedsErase;
+                        self.last_result = packet::RESULT_ERROR;
                         error!("LOG: header write error -- {}", Debug2Format(&e));
                     }
                 }
             }
             Err(e) => {
                 self.state = State::NeedsErase;
+                self.last_result = packet::RESULT_ERROR;
                 error!("LOG: error -- {}", Debug2Format(&e));
             }
         }
+    }
+
+    fn publish(&self) {
+        let (code, page) = match self.state {
+            State::Ready { end } => (packet::LOG_STATE_READY, end),
+            State::Full => (packet::LOG_STATE_FULL, PAGE_CNT),
+            State::Unavailable => (packet::LOG_STATE_UNAVAILABLE, 0),
+            State::NeedsErase => (packet::LOG_STATE_NEEDS_ERASE, 0),
+            State::Erasing { .. } => (packet::LOG_STATE_ERASING, 0),
+            State::Logging { page } => (packet::LOG_STATE_LOGGING, page),
+        };
+
+        LOG_STATE.store(code, Ordering::Relaxed);
+        LOG_PAGE.store(page, Ordering::Relaxed);
+        CMD_CNT.store(self.cmd_count, Ordering::Relaxed);
+        LAST_CMD.store(self.last_cmd, Ordering::Relaxed);
+        LAST_RESULT.store(self.last_result, Ordering::Relaxed);
     }
 }
 
@@ -207,6 +252,9 @@ pub async fn logger_task(
         nor: main_nor,
         header: main_header,
         state: init_state,
+        last_cmd: 0,
+        cmd_count: 0,
+        last_result: 0,
     };
 
     loop {
@@ -222,5 +270,6 @@ pub async fn logger_task(
             logger.handle(cmd).await;
         }
         logger.erase_step().await;
+        logger.publish();
     }
 }

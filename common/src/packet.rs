@@ -15,8 +15,8 @@ pub const CMD_START: u8 = 0x11;
 
 /// Sample body: seq u32, t_us u32, temp i16, gyro 3×i16, accel 3×i16.
 const SAMPLE_BODY_LEN: usize = 22;
-/// Status body: 15 × u32, freq_fine i8.
-const STATUS_BODY_LEN: usize = 15 * 4 + 1;
+/// Status body: 15 × u32, freq_fine i8, log_state u8, log_page u32, cmd_count, last_cmd, last_result u8.
+const STATUS_BODY_LEN: usize = 15 * 4 + 1 + 1 + 4 + 3;
 
 pub const CMD_FRAME_LEN: usize = frame_len(0);
 
@@ -32,6 +32,19 @@ const fn frame_len(body: usize) -> usize {
 pub const SAMPLE_FRAME_LEN: usize = frame_len(SAMPLE_BODY_LEN);
 pub const STATUS_FRAME_LEN: usize = frame_len(STATUS_BODY_LEN);
 const MAX_PAYLOAD_LEN: usize = payload_len(STATUS_BODY_LEN);
+
+pub const LOG_STATE_UNAVAILABLE: u8 = 0;
+pub const LOG_STATE_NEEDS_ERASE: u8 = 1;
+pub const LOG_STATE_READY: u8 = 2;
+pub const LOG_STATE_FULL: u8 = 3;
+pub const LOG_STATE_ERASING: u8 = 4;
+pub const LOG_STATE_LOGGING: u8 = 5;
+
+pub const RESULT_NONE: u8 = 0;
+pub const RESULT_PENDING: u8 = 1;
+pub const RESULT_OK: u8 = 2;
+pub const RESULT_REJECTED: u8 = 3;
+pub const RESULT_ERROR: u8 = 4;
 
 /// Sent at 1 Hz. Counters are cumulative since boot; maxima are per status period.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +72,11 @@ pub struct Status {
     pub log_baro_gaps: u32,
     /// INTERNAL_FREQ_FINE (0x4F).
     pub freq_fine: i8,
+    pub log_state: u8,
+    pub log_page: u32,
+    pub cmd_count: u8,
+    pub last_cmd: u8,
+    pub last_result: u8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -199,6 +217,9 @@ impl Reader<'_> {
         self.pos += N;
         a
     }
+    fn u8(&mut self) -> u8 {
+        u8::from_le_bytes(self.take())
+    }
     fn i8(&mut self) -> i8 {
         i8::from_le_bytes(self.take())
     }
@@ -264,6 +285,11 @@ pub fn encode_status(s: &Status, out: &mut [u8; STATUS_FRAME_LEN]) -> usize {
     w.u32(s.log_baro_hwm);
     w.u32(s.log_baro_gaps);
     w.i8(s.freq_fine);
+    w.u8(s.log_state);
+    w.u32(s.log_page);
+    w.u8(s.cmd_count);
+    w.u8(s.last_cmd);
+    w.u8(s.last_result);
     finish(&mut p, out)
 }
 
@@ -315,6 +341,11 @@ pub fn decode(frame: &[u8]) -> Result<Packet, DecodeError> {
             log_baro_hwm: r.u32(),
             log_baro_gaps: r.u32(),
             freq_fine: r.i8(),
+            log_state: r.u8(),
+            log_page: r.u32(),
+            cmd_count: r.u8(),
+            last_cmd: r.u8(),
+            last_result: r.u8(),
         })),
         TYPE_SAMPLE | TYPE_STATUS => Err(DecodeError::Length),
         t => Err(DecodeError::UnknownType(t)),
@@ -380,6 +411,11 @@ mod tests {
             log_baro_hwm: 3,
             log_baro_gaps: 1,
             freq_fine: -12,
+            log_state: LOG_STATE_LOGGING,
+            log_page: 0x0001_2345,
+            cmd_count: 7,
+            last_cmd: CMD_START,
+            last_result: RESULT_OK,
         }
     }
 

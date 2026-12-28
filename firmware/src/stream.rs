@@ -57,6 +57,11 @@ fn status(freq_fine: i8) -> Status {
         log_baro_hwm: logger::BARO.stats.hwm.swap(0, Ordering::Relaxed),
         log_baro_gaps: logger::BARO.stats.gaps.load(Ordering::Relaxed),
         freq_fine,
+        log_state: logger::LOG_STATE.load(Ordering::Relaxed),
+        log_page: logger::LOG_PAGE.load(Ordering::Relaxed),
+        cmd_count: logger::CMD_CNT.load(Ordering::Relaxed),
+        last_cmd: logger::LAST_CMD.load(Ordering::Relaxed),
+        last_result: logger::LAST_RESULT.load(Ordering::Relaxed),
     }
 }
 

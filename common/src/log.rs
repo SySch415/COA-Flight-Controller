@@ -4,7 +4,7 @@
 //! page boundary; the unused tail stays 0xFF. All fields are little-endian.
 //! The header and every record end with `crc16` over the preceding bytes.
 
-use crate::packet::crc16;
+use crate::{BaroSample, ImuSample, packet::crc16};
 
 pub const PAGE_LEN: usize = 256;
 pub const MAGIC: [u8; 4] = *b"COAL";
@@ -315,6 +315,24 @@ impl Record {
             _ => return Err(Error::Type(t)),
         };
         Ok((rec, n))
+    }
+
+    pub fn from_imu(sample: &ImuSample) -> Self {
+        Self::Imu {
+            seq: sample.seq,
+            t_us: sample.t_us as u32,
+            gyro: sample.gyro,
+            accel: sample.accel,
+        }
+    }
+
+    pub fn from_baro(sample: &BaroSample) -> Self {
+        Self::Baro {
+            seq: sample.seq,
+            t_us: sample.t_us as u32,
+            pressure: sample.raw.pressure,
+            temp: sample.raw.temp_log(),
+        }
     }
 }
 
@@ -799,5 +817,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn from_imu_truncates_time_and_drops_temp() {
+        let s = ImuSample {
+            seq: 0x0102_0304,
+            t_us: 0x0000_0001_DEAD_BEEF,
+            temp: 1234,
+            gyro: [1, -2, i16::MAX],
+            accel: [-4, 5, i16::MIN],
+        };
+        assert_eq!(
+            Record::from_imu(&s),
+            Record::Imu {
+                seq: 0x0102_0304,
+                t_us: 0xDEAD_BEEF,
+                gyro: [1, -2, i16::MAX],
+                accel: [-4, 5, i16::MIN],
+            }
+        );
+    }
+
+    #[test]
+    fn from_baro_truncates_time_and_scales_temp() {
+        let s = BaroSample {
+            seq: 7,
+            t_us: u64::from(u32::MAX) + 5,
+            raw: crate::bmp581::Raw {
+                pressure: 0x00FF_FFFF,
+                temp: -10 * 65536 - 32768,
+            },
+        };
+        assert_eq!(
+            Record::from_baro(&s),
+            Record::Baro {
+                seq: 7,
+                t_us: 4,
+                pressure: 0x00FF_FFFF,
+                temp: -10 * 256 - 128,
+            }
+        );
+    }
+
+    #[test]
+    fn converted_records_fill_a_page_exactly() {
+        let mut page = Page::new();
+        let imu = Record::from_imu(&ImuSample::default());
+        for _ in 0..10 {
+            assert!(page.push(&imu));
+        }
+        assert!(!page.push(&imu));
+        let baro = Record::from_baro(&BaroSample::default());
+        assert!(page.push(&baro));
+        assert!(!page.push(&baro));
     }
 }

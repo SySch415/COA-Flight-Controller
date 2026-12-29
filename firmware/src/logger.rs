@@ -14,6 +14,7 @@ use embedded_hal_async::spi::SpiDevice;
 use common::log::{self, LogState, Record};
 
 use crate::board::NorSpi;
+use crate::{baro, imu};
 
 /// ≈ 68 ms at 945 Hz.
 const IMU_DEPTH: usize = 64;
@@ -97,7 +98,7 @@ struct Logger {
 }
 
 impl Logger {
-    async fn handle(&mut self, cmd: Command) {
+    async fn handle(&mut self, cmd: Command, last_imu: Option<ImuSample>) {
         self.last_cmd = match cmd {
             Command::Erase => packet::CMD_ERASE,
             Command::Start => packet::CMD_START,
@@ -123,7 +124,14 @@ impl Logger {
                 self.last_result = packet::RESULT_OK;
                 self.buf.clear();
                 self.state = State::Logging { page: end };
-                info!("LOG: Logging")
+                info!("LOG: Logging");
+                self.log(Record::Event {
+                    seq: last_imu.map_or(0, |s| s.seq),
+                    t_us: last_imu.map_or(0, |s| s.t_us as u32),
+                    code: log::EVENT_START,
+                    arg: self.reset_flags,
+                })
+                .await;
             }
             (c, s) => {
                 self.last_result = packet::RESULT_REJECTED;
@@ -243,6 +251,40 @@ impl Logger {
             self.buf.push(&rec);
         }
     }
+
+    async fn status_step(&mut self, last: Option<ImuSample>) {
+        if Instant::now() < self.next_status {
+            return;
+        }
+
+        self.next_status += Duration::from_secs(1);
+        let imu_hwm = IMU.stats.hwm.swap(0, Ordering::Relaxed);
+        LOG_IMU_HWM.store(imu_hwm, Ordering::Relaxed);
+        let baro_hwm = BARO.stats.hwm.swap(0, Ordering::Relaxed);
+        LOG_BARO_HWM.store(baro_hwm, Ordering::Relaxed);
+
+        let State::Logging { .. } = self.state else {
+            return;
+        };
+
+        let status = log::Status {
+            seq: last.map_or(0, |s| s.seq),
+            t_us: Instant::now().as_micros() as u32,
+            imu_temp: last.map_or(0, |s| s.temp),
+            int1_timeouts: imu::INT1_TIMEOUTS.load(Ordering::Relaxed),
+            imu_read_errors: imu::READ_ERRORS.load(Ordering::Relaxed),
+            imu_drops: IMU.stats.drops.load(Ordering::Relaxed),
+            baro_errors: baro::READ_ERRORS
+                .load(Ordering::Relaxed)
+                .wrapping_add(baro::INT_TIMEOUTS.load(Ordering::Relaxed)),
+            baro_drops: BARO.stats.drops.load(Ordering::Relaxed),
+            flash_errors: 0,
+            imu_hwm: imu_hwm as u16,
+            baro_hwm: baro_hwm as u16,
+        };
+
+        self.log(Record::Status(status)).await;
+    }
 }
 
 pub async fn find_end<SPI: SpiDevice>(nor: &mut W25q<SPI>) -> Result<u32, Error<SPI::Error>> {
@@ -318,9 +360,10 @@ pub async fn logger_task(
         }
 
         if let Ok(cmd) = COMMANDS.try_receive() {
-            logger.handle(cmd).await;
+            logger.handle(cmd, prev_imu).await;
         }
         logger.erase_step().await;
+        logger.status_step(prev_imu).await;
         logger.publish();
     }
 }

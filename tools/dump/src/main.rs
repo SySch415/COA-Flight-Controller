@@ -2,10 +2,14 @@
 //!
 //! Image: raw 256 B pages, page 0 = header, then data pages in order, no framing.
 
+mod walk;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use common::log::{Header, PAGE_LEN};
+use common::log::{Header, PAGE_LEN, Record};
+
+use walk::{Item, Walk};
 
 const USAGE: &str = "usage: coa-dump <image>";
 
@@ -38,7 +42,27 @@ fn run(image: PathBuf) -> Result<(), String> {
         header.imu_freq_fine,
         header.baro_config
     );
+    let w = walk::walk(&img)?;
+    print_walk(&w);
     Ok(())
+}
+
+fn print_walk(w: &Walk) {
+    let (mut imu, mut baro, mut event, mut status) = (0, 0, 0, 0);
+    for item in &w.items {
+        match item {
+            Item::Rec(Record::Imu { .. }) => imu += 1,
+            Item::Rec(Record::Baro { .. }) => baro += 1,
+            Item::Rec(Record::Event { .. }) => event += 1,
+            Item::Rec(Record::Status(_)) => status += 1,
+            Item::Torn { page, cause } => println!("torn page {page}: {cause:?}"),
+            Item::Hole { page } => println!("hole page {page}"),
+        }
+    }
+    println!(
+        "pages {} (blank tail {})  imu {imu}  baro {baro}  event {event}  status {status}",
+        w.pages, w.blank_tail
+    );
 }
 
 fn main() -> ExitCode {

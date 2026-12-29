@@ -16,7 +16,7 @@ In progress.
 | 5b1  | End-of-log binary search (`log::Search`, `logger::find_end`)                                                                         | Done                       |
 | 5b2  | Header contents (git hash via `build.rs`, IMU/baro config read back); boot state from header + end                                   | Done                       |
 | 5b3  | Logger: records → page buffer → NOR page program; NOR polled on IMU arrivals, no `Timer` loop                                        | Done                       |
-| 5b4  | Flash-full stop, error events, program deadline                                                                                      |                            |
+| 5b4  | Log events: START (arg = reset flags), 1 Hz `Status` record; flash-full event dropped (end page shows it)                            | Done                       |
 | 5c1  | Commands on USART3 RX: erase (writes header last) / start; logging stopped after any reset                                           | Done                       |
 | 5c2  | Commands: stop / dump                                                                                                                |                            |
 | 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) | Done                       |
@@ -180,7 +180,16 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **Lost on reset:** the RAM page, ≤ 10.6 ms. Accepted.
 - **Hardware (2026-12-28, no probe):** 66 s run: page climbs ~94.5/s, `log_imu_hwm` 1, `log_baro_hwm` 1, 0 drops. RESET → boot end 6265 (last status frame 6239, ~0.27 s earlier). A later run filled the chip → `Full`.
 - **Single late read:** 1 firmware gap (~800 µs late, no lost edge) in the status window of the start command. Not reproduced on repeated starts; treated as background.
-- **Capture while logging (61.8 s, D5 = NOR CS PD2):** wake 2.42–6.00 µs, INT1 → read end max 37.12 µs, 0 INT1 edges without a read; worst case unchanged vs the priority capture. Slow wakes (> 4.0 µs) 6 → 143: 120 of them at 630–660 µs after a NOR CS edge, i.e. the first IMU wake after each page program (2 % of those wakes vs ~0.1 % elsewhere), almost all 4.04–4.12 µs (1–3 analyzer samples over). All 7 wakes > 5 µs are in the known baro-deadline cluster (D4 +160 µs). Cause open: I-cache refill after the flush code path, or rail sag from program current on the breadboard.
+- **Capture while logging (61.8 s, D5 = NOR CS PD2):** wake 2.42–6.00 µs, INT1 → read end max 37.12 µs, 0 INT1 edges without a read; worst case unchanged vs the priority capture. Slow wakes (> 4.0 µs) 6 → 143: 120 of them at 630–660 µs after a NOR CS edge, i.e. the first IMU wake after each page program (2 % of those wakes vs ~0.1 % elsewhere), almost all 4.04–4.12 µs (1–3 analyzer samples over). All 7 wakes > 5 µs are in the known baro-deadline cluster (D4 +160 µs). Cause open: I-cache refill after the flush code path (the I-cache is on, `main.rs`), or rail sag from program current on the breadboard.
+
+## Log events and status records (step 5b4, 2026-12-28)
+
+- **Scope change:** no flash-full event (no page left to hold it; the dump sees end = `PAGE_CNT`) and no NOR error event (can't be written to the failing chip). Sensor errors go in the 1 Hz `Status` record instead of separate events. STOP comes with the stop command (5c2).
+- **START:** `Event { seq, t_us, EVENT_START, arg }`, first record of each session, written after `start` sets `Logging`. `seq`/`t_us` from the last IMU sample (0 if none yet). `arg` = RCC_CSR bits 25–31 (BOR, PIN, POR, SFT, IWDG, WWDG, LPWR), read once at boot and cleared with RMVF; embassy never clears them. Needs the `unstable-pac` feature on `embassy-stm32`.
+- **Status record:** every 1 s while logging: last IMU `seq` and die temp, `t_us`, IMU timeouts/read errors, baro read errors + INT timeouts, logger queue drops, per-second queue hwm. `flash_errors` stays 0 (a NOR error ends logging). ~0.2 % of the log.
+- **hwm ownership:** `stats.hwm` is reset by `swap(0)`, so it can have only one reader. `logger_task` swaps it once per second in every state and publishes `LOG_IMU_HWM` / `LOG_BARO_HWM`; the stream status frame reads those.
+- **Header mismatch after reflash:** `fw_version` is part of the header, so every new build boots in `NeedsErase(Mismatch)` and needs an erase before logging. Intended: one log, one build.
+- **Hardware (2026-12-28):** RESET → ready; stream hwm updates in every state. Record contents unverified until the dump tool (6).
 
 ## Carry forward
 
@@ -196,5 +205,6 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **Commands in flight:** UART is the M2 bench source only. Later the radio deframer and the flight state machine push the same `Command`s (start on arm, stop on landed; erase refused unless IDLE). Radio commands need a sequence number and a key on top of the CRC.
 - **Reset in flight:** M2 keeps logging stopped after any reset until `start`. In flight that loses the rest of the flight after a brownout or watchdog reset. Flight policy: if armed/flying before the reset (flag in backup-domain RAM), resume at `find_end` immediately. The mechanism (header + `find_end`) already supports it.
 - **Log capacity:** ~12 min at current rates; step 7's 10-min run leaves ~2 min. Size the flight profile (pre-launch idle, decimation, or bigger flash) before the PCB order is final.
-- **NOR wake shift:** re-check the first-wake-after-program slow wakes on the PCB capture; check whether the I-cache is enabled in init.
+- **NOR wake shift:** re-check the first-wake-after-program slow wakes on the PCB capture. The I-cache stays on (flash wait states make it essential). To confirm the cause, one diagnostic capture with it off; if the budget ever needs it, place the IMU wake path in ITCM RAM.
+- **`stream.py` across a board reset:** `fw` deltas go negative (last − first), and the `seq` drop reads as one ~4e9 SEQ GAP plus a T GAP. Fix on its own branch: `seq` backwards ⇒ new segment + `FW REBOOT` event; `int1_edges` backwards ⇒ carry counter deltas, zero baseline; reboots count as a fault.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.

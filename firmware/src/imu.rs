@@ -12,7 +12,7 @@ use lsm::prelude::*;
 use lsm6dsv320x_rs::asynchronous as lsm;
 
 use crate::board::ImuSpi;
-use crate::stream;
+use crate::{logger, stream};
 
 /// Max time for one read (normally ~30 µs).
 const READ_TIMEOUT: Duration = Duration::from_millis(5);
@@ -29,6 +29,10 @@ pub static INT1_EDGES: AtomicU32 = AtomicU32::new(0);
 pub static INT1_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
 pub static WAKE: WakeStats = WakeStats::new();
+
+/// Phase reference for `timer-load`.
+#[cfg(feature = "timer-load")]
+pub static LAST_WAKE_US: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, defmt::Format)]
 pub enum ImuError {
@@ -149,6 +153,25 @@ pub async fn configure(spi: &mut ImuSpi) -> Result<i8, ImuError> {
     result
 }
 
+/// SPI read command for CTRL1 (0x10): bit 7 set = read.
+const CTRL_BURST_CMD: u8 = 0x80 | 0x10;
+/// Command byte + CTRL1..CTRL8 (0x10..0x17).
+const CTRL_BURST_LEN: usize = 9;
+
+/// CTRL1 (accel ODR/mode), CTRL2 (gyro ODR/mode), CTRL6 (gyro FS/LPF1),
+/// CTRL8 (accel FS/LPF2): the log header's `imu_config`. One burst; needs
+/// auto-increment (set by `configure`). Expected after M1 config: 09 09 0C 03.
+pub async fn config_regs(spi: &mut ImuSpi) -> Result<[u8; 4], ImuError> {
+    let mut buf = [0u8; CTRL_BURST_LEN];
+    buf[0] = CTRL_BURST_CMD;
+    with_timeout(READ_TIMEOUT, spi.transfer_in_place(&mut buf))
+        .await
+        .map_err(|_| ImuError::Timeout)?
+        .map_err(|_| ImuError::Bus)?;
+    // buf[n] = register 0x10 + n - 1
+    Ok([buf[1], buf[2], buf[6], buf[8]])
+}
+
 /// SPI read command for OUT_TEMP_L (0x20): bit 7 set = read.
 const BURST_CMD: u8 = 0x80 | 0x20;
 /// Command byte + 14 data bytes (temp, gyro XYZ, accel XYZ).
@@ -212,6 +235,8 @@ pub async fn imu_task(
         READ_US_MAX.fetch_max(read_us, Ordering::Relaxed);
 
         WAKE.record(&mut prev_wake, t_wake.as_micros(), period_us);
+        #[cfg(feature = "timer-load")]
+        LAST_WAKE_US.store(t_wake.as_micros() as u32, Ordering::Relaxed);
 
         // failed read leaves a gap
         seq = seq.wrapping_add(1);
@@ -229,6 +254,7 @@ pub async fn imu_task(
                 if stream::SAMPLES.try_send(sample).is_err() {
                     stream::DROPS.fetch_add(1, Ordering::Relaxed);
                 }
+                logger::IMU.try_push(sample);
             }
             Err(_) => {
                 READ_ERRORS.fetch_add(1, Ordering::Relaxed);

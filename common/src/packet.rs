@@ -10,11 +10,15 @@ use crate::ImuSample;
 
 pub const TYPE_SAMPLE: u8 = 0x01;
 pub const TYPE_STATUS: u8 = 0x02;
+pub const CMD_ERASE: u8 = 0x10;
+pub const CMD_START: u8 = 0x11;
 
 /// Sample body: seq u32, t_us u32, temp i16, gyro 3×i16, accel 3×i16.
 const SAMPLE_BODY_LEN: usize = 22;
-/// Status body: 9 × u32, freq_fine i8.
-const STATUS_BODY_LEN: usize = 9 * 4 + 1;
+/// Status body: 15 × u32, freq_fine i8, log_state u8, log_page u32, cmd_count, last_cmd, last_result u8.
+const STATUS_BODY_LEN: usize = 15 * 4 + 1 + 1 + 4 + 3;
+
+pub const CMD_FRAME_LEN: usize = frame_len(0);
 
 /// type + body + CRC.
 const fn payload_len(body: usize) -> usize {
@@ -28,6 +32,19 @@ const fn frame_len(body: usize) -> usize {
 pub const SAMPLE_FRAME_LEN: usize = frame_len(SAMPLE_BODY_LEN);
 pub const STATUS_FRAME_LEN: usize = frame_len(STATUS_BODY_LEN);
 const MAX_PAYLOAD_LEN: usize = payload_len(STATUS_BODY_LEN);
+
+pub const LOG_STATE_UNAVAILABLE: u8 = 0;
+pub const LOG_STATE_NEEDS_ERASE: u8 = 1;
+pub const LOG_STATE_READY: u8 = 2;
+pub const LOG_STATE_FULL: u8 = 3;
+pub const LOG_STATE_ERASING: u8 = 4;
+pub const LOG_STATE_LOGGING: u8 = 5;
+
+pub const RESULT_NONE: u8 = 0;
+pub const RESULT_PENDING: u8 = 1;
+pub const RESULT_OK: u8 = 2;
+pub const RESULT_REJECTED: u8 = 3;
+pub const RESULT_ERROR: u8 = 4;
 
 /// Sent at 1 Hz. Counters are cumulative since boot; maxima are per status period.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,8 +61,22 @@ pub struct Status {
     pub read_us_max: u32,
     /// µs
     pub dt_us_max: u32,
+    /// Logger queues: channel full.
+    pub log_imu_drops: u32,
+    /// Most queued at once.
+    pub log_imu_hwm: u32,
+    /// Missing seq at the drain.
+    pub log_imu_gaps: u32,
+    pub log_baro_drops: u32,
+    pub log_baro_hwm: u32,
+    pub log_baro_gaps: u32,
     /// INTERNAL_FREQ_FINE (0x4F).
     pub freq_fine: i8,
+    pub log_state: u8,
+    pub log_page: u32,
+    pub cmd_count: u8,
+    pub last_cmd: u8,
+    pub last_result: u8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -64,6 +95,12 @@ pub enum DecodeError {
     Crc,
     /// Unknown type byte.
     UnknownType(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Erase,
+    Start,
 }
 
 /// CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR.
@@ -180,6 +217,9 @@ impl Reader<'_> {
         self.pos += N;
         a
     }
+    fn u8(&mut self) -> u8 {
+        u8::from_le_bytes(self.take())
+    }
     fn i8(&mut self) -> i8 {
         i8::from_le_bytes(self.take())
     }
@@ -238,7 +278,18 @@ pub fn encode_status(s: &Status, out: &mut [u8; STATUS_FRAME_LEN]) -> usize {
     w.u32(s.tx_errors);
     w.u32(s.read_us_max);
     w.u32(s.dt_us_max);
+    w.u32(s.log_imu_drops);
+    w.u32(s.log_imu_hwm);
+    w.u32(s.log_imu_gaps);
+    w.u32(s.log_baro_drops);
+    w.u32(s.log_baro_hwm);
+    w.u32(s.log_baro_gaps);
     w.i8(s.freq_fine);
+    w.u8(s.log_state);
+    w.u32(s.log_page);
+    w.u8(s.cmd_count);
+    w.u8(s.last_cmd);
+    w.u8(s.last_result);
     finish(&mut p, out)
 }
 
@@ -283,9 +334,47 @@ pub fn decode(frame: &[u8]) -> Result<Packet, DecodeError> {
             tx_errors: r.u32(),
             read_us_max: r.u32(),
             dt_us_max: r.u32(),
+            log_imu_drops: r.u32(),
+            log_imu_hwm: r.u32(),
+            log_imu_gaps: r.u32(),
+            log_baro_drops: r.u32(),
+            log_baro_hwm: r.u32(),
+            log_baro_gaps: r.u32(),
             freq_fine: r.i8(),
+            log_state: r.u8(),
+            log_page: r.u32(),
+            cmd_count: r.u8(),
+            last_cmd: r.u8(),
+            last_result: r.u8(),
         })),
         TYPE_SAMPLE | TYPE_STATUS => Err(DecodeError::Length),
+        t => Err(DecodeError::UnknownType(t)),
+    }
+}
+
+/// Host → device. Returns frame length, delimiter included.
+pub fn encode_command(c: Command, out: &mut [u8; CMD_FRAME_LEN]) -> usize {
+    let mut p = [0u8; payload_len(0)];
+    p[0] = match c {
+        Command::Erase => CMD_ERASE,
+        Command::Start => CMD_START,
+    };
+    finish(&mut p, out)
+}
+
+pub fn decode_command(frame: &[u8]) -> Result<Command, DecodeError> {
+    let mut payl = [0u8; payload_len(0)];
+    let n = cobs_decode(frame, &mut payl)?;
+    if n != payload_len(0) {
+        return Err(DecodeError::Length); // type + CRC, no body
+    }
+    let crc = u16::from_le_bytes([payl[1], payl[2]]);
+    if crc16(&payl[..1]) != crc {
+        return Err(DecodeError::Crc);
+    }
+    match payl[0] {
+        CMD_ERASE => Ok(Command::Erase),
+        CMD_START => Ok(Command::Start),
         t => Err(DecodeError::UnknownType(t)),
     }
 }
@@ -315,7 +404,18 @@ mod tests {
             tx_errors: 0,
             read_us_max: 83,
             dt_us_max: 1059,
+            log_imu_drops: 1,
+            log_imu_hwm: 12,
+            log_imu_gaps: 2,
+            log_baro_drops: 0,
+            log_baro_hwm: 3,
+            log_baro_gaps: 1,
             freq_fine: -12,
+            log_state: LOG_STATE_LOGGING,
+            log_page: 0x0001_2345,
+            cmd_count: 7,
+            last_cmd: CMD_START,
+            last_result: RESULT_OK,
         }
     }
 
@@ -443,5 +543,88 @@ mod tests {
         // Valid CRC, but a sample type with a 3-byte body.
         let (f, n) = raw_frame(&[TYPE_SAMPLE, 1, 2, 3]);
         assert_eq!(decode(&f[..n - 1]), Err(DecodeError::Length));
+    }
+
+    fn encode_cmd(c: Command) -> [u8; CMD_FRAME_LEN] {
+        let mut f = [0u8; CMD_FRAME_LEN];
+        assert_eq!(encode_command(c, &mut f), CMD_FRAME_LEN);
+        f
+    }
+
+    #[test]
+    fn command_known_frames() {
+        // Pinned for tools/stream.py.
+        assert_eq!(encode_cmd(Command::Erase), [0x04, 0x10, 0xC1, 0xF3, 0x00]);
+        assert_eq!(encode_cmd(Command::Start), [0x04, 0x11, 0xE0, 0xE3, 0x00]);
+    }
+
+    #[test]
+    fn command_roundtrip() {
+        for c in [Command::Erase, Command::Start] {
+            let f = encode_cmd(c);
+            assert_eq!(decode_command(&f[..CMD_FRAME_LEN - 1]), Ok(c));
+        }
+    }
+
+    #[test]
+    fn command_bit_flip_is_rejected() {
+        // 0x10 ^ 0x01 = CMD_START: a flipped erase must not become a start.
+        let mut f = encode_cmd(Command::Erase);
+        f[1] ^= 0x01;
+        assert_eq!(
+            decode_command(&f[..CMD_FRAME_LEN - 1]),
+            Err(DecodeError::Crc)
+        );
+    }
+
+    #[test]
+    fn command_unknown_type_is_reported() {
+        for t in [0x7F, TYPE_SAMPLE, TYPE_STATUS] {
+            let (f, n) = raw_frame(&[t]);
+            assert_eq!(
+                decode_command(&f[..n - 1]),
+                Err(DecodeError::UnknownType(t))
+            );
+        }
+    }
+
+    #[test]
+    fn command_rejects_stream_frame() {
+        let mut f = [0u8; STATUS_FRAME_LEN];
+        let n = encode_status(&status(), &mut f);
+        assert_eq!(decode_command(&f[..n - 1]), Err(DecodeError::Cobs));
+    }
+
+    #[test]
+    fn command_wrong_length_is_rejected() {
+        let (f, n) = raw_frame(&[]); // CRC only, no type
+        assert_eq!(decode_command(&f[..n - 1]), Err(DecodeError::Length));
+        assert_eq!(decode_command(&[]), Err(DecodeError::Length));
+        // Valid CRC, but a body: longer than the decode buffer.
+        let (f, n) = raw_frame(&[CMD_ERASE, 0x00]);
+        assert_eq!(decode_command(&f[..n - 1]), Err(DecodeError::Cobs));
+    }
+
+    #[test]
+    fn command_garbage_never_panics() {
+        // Every input up to 2 bytes, then pseudo-random 3..=8 byte inputs.
+        for a in 0..=255u8 {
+            let _ = decode_command(&[a]);
+            for b in 0..=255u8 {
+                let _ = decode_command(&[a, b]);
+            }
+        }
+        let mut x: u32 = 1;
+        for _ in 0..100_000 {
+            let mut buf = [0u8; 8];
+            for v in &mut buf {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); // LCG
+                *v = (x >> 24) as u8;
+            }
+            let len = 3 + (x as usize % 6);
+            if decode_command(&buf[..len]).is_ok() {
+                assert_eq!(buf[..len].len(), CMD_FRAME_LEN - 1);
+            }
+        }
     }
 }

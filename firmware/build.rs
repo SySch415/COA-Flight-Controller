@@ -1,6 +1,11 @@
-// Runs on the host before the firmware is compiled. Its only job here is to
-// pass linker arguments.
+// Runs on the host before the firmware is compiled: linker arguments and
+// the firmware version for the log header.
+
+use std::process::Command;
+
 fn main() {
+    fw_version();
+
     // Don't page-align sections; flash is too small to waste on padding.
     println!("cargo:rustc-link-arg-bins=--nmagic");
     // cortex-m-rt's linker script: vector table, reset handler, and it
@@ -8,4 +13,50 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=-Tlink.x");
     // defmt's linker script: keeps format strings in a non-loaded section.
     println!("cargo:rustc-link-arg-bins=-Tdefmt.x");
+}
+
+/// FW_VERSION = 7-char git hash, plus '+' if tracked files differ from it.
+/// "unknown" if git isn't available. Fits `log::Header::fw_version` (8 B).
+fn fw_version() {
+    let hash = git(&["rev-parse", "--short=7", "HEAD"]);
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty());
+    let version = match (hash, dirty) {
+        (Some(h), Some(d)) => format!("{}{}", &h[..7], if d { "+" } else { "" }),
+        _ => "unknown".to_string(),
+    };
+    println!("cargo:rustc-env=FW_VERSION={version}");
+
+    // Declaring any rerun-if-changed replaces Cargo's default (rerun on any
+    // package file change), so list everything the version depends on.
+    // New commit or branch switch:
+    for path in ["HEAD", "packed-refs"] {
+        rerun_git_path(path);
+    }
+    if let Some(head_ref) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        rerun_git_path(&head_ref);
+    }
+    // Dirty flag: staging, and edits to source (directories are scanned recursively).
+    rerun_git_path("index");
+    for path in [
+        "build.rs",
+        "Cargo.toml",
+        "src",
+        "../common/src",
+        "../common/Cargo.toml",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+}
+
+fn rerun_git_path(path: &str) {
+    if let Some(p) = git(&["rev-parse", "--git-path", path]) {
+        println!("cargo:rerun-if-changed={p}");
+    }
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }

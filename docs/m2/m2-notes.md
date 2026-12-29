@@ -2,40 +2,27 @@
 
 In progress.
 
-<<<<<<< Updated upstream
 ## Plan
 
-| Step | Work | Status |
-| ---- | ---- | ------ |
-| 1 | Log format, `common/src/log.rs` | Done |
-| 2 | BMP581 driver, `common/src/bmp581.rs` | Done (PR #6) |
-| 3a | NOR bring-up: JEDEC ID, status registers | Done |
-| 3b | NOR driver + erase/program/verify test (`nor-test`) | Done (PR #7) |
-| 4a | Baro bring-up on SPI4: init + one read at boot | Done (SPI mode 3 required) |
-| 4b | Baro task on P2 executor, DRDY + timestamp, rate measurement | In progress |
-| 5 | Logger task, baro/IMU channels, erase/start/stop/dump commands | |
-| 6 | Rust dump tool in `tools/` | |
-| 7 | Test runs: 10-min log, power cut, flash full, M1 timing under load | |
+| Step | Work                                                                                                                                 | Status                     |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------- |
+| 1    | Log format, `common/src/log.rs`                                                                                                      | Done                       |
+| 2    | BMP581 driver, `common/src/bmp581.rs`                                                                                                | Done (PR #6)               |
+| 3a   | NOR bring-up: JEDEC ID, status registers                                                                                             | Done                       |
+| 3b   | NOR driver + erase/program/verify test (`nor-test`)                                                                                  | Done (PR #7)               |
+| 4a   | Baro bring-up on SPI4: init + one read at boot                                                                                       | Done (SPI mode 3 required) |
+| 4b   | Baro task on P2 executor, DRDY + timestamp, rate measurement                                                                         | Done (PR #8)               |
+| 5a   | `BaroSample`, `QueueStats`; IMU (64) and baro (8) channels in `logger.rs`; IMU tap + baro send; drain task counting seq gaps         | Done (timing pass)         |
+| 5b1  | End-of-log binary search (`log::Search`, `logger::find_end`)                                                                         | Done                       |
+| 5b2  | Header contents (git hash via `build.rs`, IMU/baro config read back); boot state from header + end                                   | Done                       |
+| 5b3  | Logger: records → page buffer → NOR page program; NOR polled on IMU arrivals, no `Timer` loop                                        | Done                       |
+| 5b4  | Log events: START (arg = reset flags), 1 Hz `Status` record; flash-full event dropped (end page shows it)                            | Done                       |
+| 5c1  | Commands on USART3 RX: erase (writes header last) / start; logging stopped after any reset                                           | Done                       |
+| 5c2  | Commands: stop / dump                                                                                                                |                            |
+| 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) | Done                       |
+| 6    | Rust dump tool in `tools/`                                                                                                           |                            |
+| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                   |                            |
 
-=======
-<<<<<<< Updated upstream
-=======
-## Plan
-
-| Step | Work                                                               | Status                     |
-| ---- | ------------------------------------------------------------------ | -------------------------- |
-| 1    | Log format, `common/src/log.rs`                                    | Done                       |
-| 2    | BMP581 driver, `common/src/bmp581.rs`                              | Done (PR #6)               |
-| 3a   | NOR bring-up: JEDEC ID, status registers                           | Done                       |
-| 3b   | NOR driver + erase/program/verify test (`nor-test`)                | Done (PR #7)               |
-| 4a   | Baro bring-up on SPI4: init + one read at boot                     | Done (SPI mode 3 required) |
-| 4b   | Baro task on P2 executor, DRDY + timestamp, rate measurement       | Done                       |
-| 5    | Logger task, baro/IMU channels, erase/start/stop/dump commands     |                            |
-| 6    | Rust dump tool in `tools/`                                         |                            |
-| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load |                            |
-
->>>>>>> Stashed changes
->>>>>>> Stashed changes
 ## Bring-up
 
 ### W25Q128JV (step 3a, 2026-12-13)
@@ -96,13 +83,128 @@ All M1 criteria still pass (criterion 1). Causes, found by binning slow wakes by
 
 Residual (accepted for M2): ~5 slow wakes/min, +1–2 µs, from the 60 ms deadline alarm landing within ~2 µs before INT1. Plus ~1–2 per capture outside any cluster, unexplained. The IMU's own 5 ms timeout alarms are phase-locked to INT1 (~254 µs before an edge) and never collide.
 
+### Timer-alarm load (step 5a, 2026-12-17)
+
+What embassy-time alarms cost the IMU wake, before the logger adds its own. `--features timer-load`: a thread-executor task arms 200 µs alarms and toggles PF15 (D5) on each. Free-running: `Timer::after_micros`, drifting against INT1. Phase-locked: `Timer::at`, only between 100 µs after an IMU wake and 100 µs before the next INT1. Baro task running. ~60 s captures, `vcd_timing.py --offset D5 --offset-edge both --max-latency 4.0`.
+
+| Run                          | Slow wakes > 4 µs | Wake latency | Jitter p-p | INT1 → read end max |
+| ---------------------------- | ----------------- | ------------ | ---------- | ------------------- |
+| 4b final (no load)           | 5 / 61 s          | 2.12–5.67 µs | 6.21 µs    | 38.58 µs            |
+| Phase-locked, ~4.7k alarms/s | 12 / 62.3 s       | 2.21–6.54 µs | 6.62 µs    | 38.71 µs            |
+| Free-running, ~4.9k alarms/s | 76 / 61.7 s       | 2.12–6.29 µs | 7.04 µs    | 39.25 µs            |
+
+Free-running slow wakes by time since the last PF15 toggle:
+
+| Since toggle | Slow / all wakes | Cause                                                                 |
+| ------------ | ---------------- | --------------------------------------------------------------------- |
+| 0–10 µs      | 36 / 4,688       | INT1 lands while the task re-arms (`schedule_wake` critical section)  |
+| 190–210 µs   | 29 / 3,845       | INT1 lands as the next alarm fires (time-driver ISR critical section) |
+| other        | 11 / ~50,000     |                                                                       |
+
+Each alarm has two collision windows: arming and firing. Count scales with alarms that drift against INT1; the max doesn't (~6.5 µs in both runs, one critical section). All M1 limits pass (jitter < 20 µs, INT1 → read end < 200 µs).
+
+Open: phase-locked had 3 of its 12 slow wakes (incl. the 6.54 µs max) among 34 wakes where the last toggle came ~30 µs late (120–130 µs before INT1). Cause unknown; one run.
+
+### Channels + drain task (step 5a, 2026-12-18)
+
+`logger::Queue<T, N>` (channel + `QueueStats`): IMU 64, baro 8. `imu_task` and `baro_task` `try_push`; `logger_task` (thread mode) awaits IMU with a 5 ms timeout and drains baro with `try_receive`. Default build, 60.9 s capture, `--offset D4 --max-latency 4.0`.
+
+| Build               | Slow wakes > 4 µs | Wake latency | Jitter p-p | INT1 → read end max |
+| ------------------- | ----------------- | ------------ | ---------- | ------------------- |
+| 4b final            | 5 / 61 s          | 2.12–5.67 µs | 6.21 µs    | 38.58 µs            |
+| 5a channels + drain | 9 / 60.9 s        | 2.42–5.71 µs | 5.54 µs    | 38.75 µs            |
+
+Baro: 3,055 INT pulses, period 19,940.71–19,950.71 µs, no gaps. All M1 limits pass.
+
+6 of 9 slow wakes at 161–177 µs after baro INT: the known 4b cluster (60 ms baro deadline alarm), not new code. None within 0–40 µs after baro INT, so the baro `try_push` critical sections don't show. No cluster tied to the logger's receive or timeout (phase-locked to INT1). 3 scattered, matching 4b's unexplained background. 9 vs 5 is within run-to-run spread for ~5/min; one capture each.
+
+Drops, high-water marks and seq gaps not yet visible: step 5d.
+
+### Logger counters in the status frame (step 5d, 2026-12-19)
+
+Status frame 9 → 15 × u32: `log_{imu,baro}_{drops,hwm,gaps}`. Drops and gaps cumulative since boot (host diffs them; survives a lost frame); hwm reset each period with `swap(0)` (a max can't be diffed). `stream.py` fails the run on any drop or gap increase and keeps a run max of hwm, printed as `period (run max/depth)`. Depths hard-coded in `stream.py` (`LOG_DEPTH`).
+
+Hardware, default build, `stream.py` ~65 s:
+
+| Counter           | IMU (64) | Baro (8) |
+| ----------------- | -------- | -------- |
+| Drops             | +0       | +0       |
+| Gaps              | +0       | +0       |
+| hwm, every period | 1        | 1        |
+
+61,295 samples, 945.299 Hz, dt 1055–1060 µs, max read 33–35 µs; all other counters +0.
+
+hwm 1 is the floor: measured right after a successful send, and the drain empties the queue before the next arrival. 0 would mean no sends that period. Baseline for 5b: the logger never erases (NOR rules), so the stall to size for is a page program: 0.31 ms SPI transfer + 0.73 ms measured (3b) / 3 ms DS max BUSY ≈ 1–4 IMU samples. Criterion 4 allows hwm ≤ 32.
+
+### Logger design (step 5b, 2026-12-19)
+
+- **Program flow / buffering:** superseded in 5b3 (below): bounded `wait_ready` before each program instead of a per-arrival SR1 poll and a hold slot.
+- **End of log:** binary search for the first erased data page, ≤ 16 page reads (~5 ms). A torn page counts as used and is skipped. Can't see holes; erase-before-log keeps the log monotonic.
+- **Header:** written last by `erase`, as a completion marker; an interrupted erase leaves no valid header. `fw_version` = git short hash (`build.rs`). IMU/baro config read back from the sensors. No calibration values in M2 (raw data logged; spec lists them).
+- **Boot state:** valid header + end < pages → ready; end = pages → full; header erased, corrupt, other version, or config ≠ current → needs erase. No append across a config change. A config read-back failure leaves logging unavailable (no header built, boot continues).
+- **Boot read-back (2026-12-19):** IMU CTRL1/2/6/8 = `09 09 0C 03`; baro OSR/ODR/DSP_CONFIG/DSP_IIR = `60 BD 03 00` (DSP_CONFIG `03` is the reset value, bits not decoded). First boot on the breadboard chip: needs erase (Blank).
+- **Order:** minimal erase/start commands (5c1) before the page writer, so 5b3 can be tested without a bench erase-at-boot (which would break the power-cut test).
+
+### Interrupt priorities (2026-12-20)
+
+Rule: an IRQ's priority matches the task it wakes. Embassy sets every DMA IRQ to P0 by default; NOR and stream TX had kept it.
+
+| Priority | IRQs                                                                       |
+| -------- | -------------------------------------------------------------------------- |
+| P0       | IMU: EXTI15_10, DMA2 S2/S3                                                 |
+| P1       | IMU executor (UART4)                                                       |
+| P2       | Baro: EXTI4, DMA2 S0/S1; baro executor (UART5)                             |
+| P3       | NOR SPI3 DMA1 S0/S5, stream TX DMA1 S3, cmd RX (USART3, DMA1 S1, step 5c1) |
+
+Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow wakes (4 in the 160–180 µs baro-deadline cluster, 2 background), INT1 → read end max 36.46 µs. No regression. Background outliers unchanged, so stream TX at P0 is unlikely to be their cause. NOR change gets its real test under page programs (5b3).
+
+## Commands (step 5c1, 2026-12-20)
+
+- **Path:** PC → ST-LINK VCP → USART3 RX (PD9), ring-buffered DMA (DMA1 stream 1, req 4). `cmd_task` deframes and sends a `Command` on a channel; `logger_task` owns `nor`, header and `LogState` and executes. One owner per peripheral, no mutex.
+- **Frame:** same as the stream: `COBS(type + body + CRC16) + 0x00`. One type byte per command, no body. CRC so line noise can't trigger an erase.
+- **erase:** allowed when not logging and the header is `Some`. Chip erase (tCE 40 s typ / 200 s max, DS), non-blocking: `logger_task` keeps draining; `busy()` checked on IMU arrivals every 100 ms against `Instant::now()` (a blocking wait would fill the IMU queue in ~68 ms), 250 s deadline → `NeedsErase`. Then header → page 0, `wait_ready` (≤ 3 ms), `boot_state` → `Ready { end: 1 }`, else `NeedsErase`. Chip erase, not erase-to-end: `find_end` can't see data beyond a hole (the 3b data at page 4656).
+- **start:** allowed only from `Ready`; state → logging from `end`. Writing comes in 5b3.
+- **Replies:** in the 1 Hz status frame (log state, end page, last command + result); `stream_task` keeps sole ownership of TX.
+- **Host:** `stream.py --send erase|start`. One process owns the port. Confirm prompt for erase on the host only.
+- **Steps:** a) `common` command frame + tests; b) USART3 split, RX ring buffer, `cmd_task`; c) `logger_task` takes over `nor`/header/state, erase + start; d) status fields; e) `stream.py --send`; f) hardware check (erase, reboot → `Ready { end: 1 }`, start).
+- **Status:** a–f done. Hardware (2026-12-20, `printf` frames): start before erase rejected; erase ~40 s, 0 IMU/baro drops during it; second erase while erasing rejected; start → `Logging`.
+- **d) status fields (2026-12-28):** `log_state` u8, `log_page` u32, `cmd_count` u8 (wraps), `last_cmd` u8, `last_result` u8 (none/pending/ok/rejected/error) appended; body 61 → 69 B. `logger_task` publishes to atomics every pass. `stream.py` prints `log: <state>, page N, cmd #n <cmd> -> <result>`. Hardware: erase pending → ok, start ok, repeat start rejected.
+- **e) `stream.py --send erase|start` (2026-12-28):** sends once on the first status frame after warm-up; prints `CMD #n <cmd> -> <result> (log <state>)` on change; `NO REPLY` (exit 1) if `cmd_count` doesn't move in 3 s. Erase asks for confirmation (`--yes` skips). Hardware: erase rejected while logging (by design, no stop until 5c2; RESET returns to ready), accepted from ready → pending, 0 gaps/drops.
+- **Probe-induced gaps (2026-12-28):** with probe-rs attached, 2 late IMU reads in ~200 s (805 µs; 1.86 ms, one DRDY edge lost) plus one on probe-rs exit (core halt). 5 min without probe, erase + start included: 283,577 samples, 0 gaps, max dt 1060 µs. Timing and acceptance runs are done without a probe attached.
+- **Reboot for checks:** `probe-rs run --preverify` (skips flashing if unchanged) or RESET with no probe attached. RESET under `probe-rs attach` leaves the core halted (reset vector catch); USB replug clears it.
+
+## Page writer (step 5b3, 2026-12-28)
+
+- **Flow:** each drained sample → `Record::from_imu` / `from_baro` → `log::Page::push`. Page full → `flush`: `wait_ready` (≤ 5 ms, normally one SR1 read) → `page_program` → clear → next page; `PAGE_CNT` → `Full`; any NOR error → `Unavailable`. `buf` cleared on start. A page fills in ~10.6 ms vs ≤ 3 ms tPP (DS), so the wait only waits on a failing chip. No hold slot: one pass can drain several baro samples, one slot can't cover that.
+- **Budget:** 10 IMU (24 B) + 1 baro (16 B) fill a page exactly. ~95 pages/s ≈ 23 KB/s, so 16 MiB holds **~12 min**.
+- **Lost on reset:** the RAM page, ≤ 10.6 ms. Accepted.
+- **Hardware (2026-12-28, no probe):** 66 s run: page climbs ~94.5/s, `log_imu_hwm` 1, `log_baro_hwm` 1, 0 drops. RESET → boot end 6265 (last status frame 6239, ~0.27 s earlier). A later run filled the chip → `Full`.
+- **Single late read:** 1 firmware gap (~800 µs late, no lost edge) in the status window of the start command. Not reproduced on repeated starts; treated as background.
+- **Capture while logging (61.8 s, D5 = NOR CS PD2):** wake 2.42–6.00 µs, INT1 → read end max 37.12 µs, 0 INT1 edges without a read; worst case unchanged vs the priority capture. Slow wakes (> 4.0 µs) 6 → 143: 120 of them at 630–660 µs after a NOR CS edge, i.e. the first IMU wake after each page program (2 % of those wakes vs ~0.1 % elsewhere), almost all 4.04–4.12 µs (1–3 analyzer samples over). All 7 wakes > 5 µs are in the known baro-deadline cluster (D4 +160 µs). Cause open: I-cache refill after the flush code path (the I-cache is on, `main.rs`), or rail sag from program current on the breadboard.
+
+## Log events and status records (step 5b4, 2026-12-28)
+
+- **Scope change:** no flash-full event (no page left to hold it; the dump sees end = `PAGE_CNT`) and no NOR error event (can't be written to the failing chip). Sensor errors go in the 1 Hz `Status` record instead of separate events. STOP comes with the stop command (5c2).
+- **START:** `Event { seq, t_us, EVENT_START, arg }`, first record of each session, written after `start` sets `Logging`. `seq`/`t_us` from the last IMU sample (0 if none yet). `arg` = RCC_CSR bits 25–31 (BOR, PIN, POR, SFT, IWDG, WWDG, LPWR), read once at boot and cleared with RMVF; embassy never clears them. Needs the `unstable-pac` feature on `embassy-stm32`.
+- **Status record:** every 1 s while logging: last IMU `seq` and die temp, `t_us`, IMU timeouts/read errors, baro read errors + INT timeouts, logger queue drops, per-second queue hwm. `flash_errors` stays 0 (a NOR error ends logging). ~0.2 % of the log.
+- **hwm ownership:** `stats.hwm` is reset by `swap(0)`, so it can have only one reader. `logger_task` swaps it once per second in every state and publishes `LOG_IMU_HWM` / `LOG_BARO_HWM`; the stream status frame reads those.
+- **Header mismatch after reflash:** `fw_version` is part of the header, so every new build boots in `NeedsErase(Mismatch)` and needs an erase before logging. Intended: one log, one build.
+- **Hardware (2026-12-28):** RESET → ready; stream hwm updates in every state. Record contents unverified until the dump tool (6).
+
 ## Carry forward
 
 - **PCB:** W25Q128JV output drive is 25 % (SR3 DRV1:DRV0 = 11, IQ factory default, DS). Fine at 6.75 MHz on the breadboard. If SPI3 runs faster on the PCB, check MISO edges on a scope; raise drive with a volatile SR3 write at boot only if needed.
 - **PCB:** F722RE has no SPI4. Baro moves from SPI4 (breadboard) to SPI2, with the stream UART off USART3. See bus allocation in `docs/measurement-requirements-and-components.md`. Only `board.rs` changes.
 - **PCB:** BMP581 SPI mode 3 if SCK has a pull-up (see 4a).
 - **IMU wake-latency budget:** set a budget (e.g. wake < 10 µs, < 1 slow wake/s over 4 µs) and re-run the IMU regression capture + slow-wake binning at every milestone exit and whenever a task is added.
-- **Timeouts and critical sections:** every deadline in a task not phase-locked to the IMU adds a random-phase alarm that masks all IRQs. Collision rate grows with alarms/s, and the masked time grows with timer-queue length. `CriticalSectionRawMutex` channels mask too. Keep deadlines per loop minimal (step 5 logger/commands) and re-measure.
-- **Low-priority supervisor (revisit):** non-IMU tasks wait without per-wait timeouts; a low-priority task checks their progress (e.g. `WAKE` counters) and flags stalls. Removes their timer alarms entirely; needs a decision on how it fits the every-wait-has-a-timeout rule.
+- **Timeouts and critical sections:** every deadline in a task not phase-locked to the IMU adds a random-phase alarm that masks all IRQs. Collision rate grows with alarms/s, and the masked time grows with timer-queue length. `CriticalSectionRawMutex` channels mask too. Keep deadlines per loop minimal (step 5 logger/commands) and re-measure. Measured in step 5a: free-running 200 µs alarms give ~6× the slow wakes of phase-locked ones at the same rate, same max. Logger: poll NOR status on IMU sample arrival and check deadlines against `Instant::now()`, not a `Timer` poll loop.
+- **Low-priority supervisor (revisit):** non-IMU tasks wait without per-wait timeouts; a low-priority task checks their progress (e.g. `WAKE` counters) and flags stalls. Removes their timer alarms entirely; needs a decision on how it fits the every-wait-has-a-timeout rule. Step 5a: it would cut slow-wake count, not the max (only BASEPRI does that), so it's a structure decision, not a timing need.
+- **Lost DRDY edges:** `seq` counts reads, so a merged INT1 edge never shows as a seq gap; only the firmware dt `gaps` counter sees it. Input-capture timestamps (below) or an edge counter independent of the read would make it countable.
+- **Runtime defmt:** `cmd_task`/`logger_task` log at runtime. Harmless without a probe; decide for flight builds whether to compile out (`DEFMT_LOG`) or replace with status counters.
 - **IMU hardware timestamps:** capture INT1 with a timer input-capture channel so sample timestamps don't depend on software wake latency. PCB: route INT1 to an input-capture-capable pin.
+- **Commands in flight:** UART is the M2 bench source only. Later the radio deframer and the flight state machine push the same `Command`s (start on arm, stop on landed; erase refused unless IDLE). Radio commands need a sequence number and a key on top of the CRC.
+- **Reset in flight:** M2 keeps logging stopped after any reset until `start`. In flight that loses the rest of the flight after a brownout or watchdog reset. Flight policy: if armed/flying before the reset (flag in backup-domain RAM), resume at `find_end` immediately. The mechanism (header + `find_end`) already supports it.
+- **Log capacity:** ~12 min at current rates; step 7's 10-min run leaves ~2 min. Size the flight profile (pre-launch idle, decimation, or bigger flash) before the PCB order is final.
+- **NOR wake shift:** re-check the first-wake-after-program slow wakes on the PCB capture. The I-cache stays on (flash wait states make it essential). To confirm the cause, one diagnostic capture with it off; if the budget ever needs it, place the IMU wake path in ITCM RAM.
+- **`stream.py` across a board reset:** `fw` deltas go negative (last − first), and the `seq` drop reads as one ~4e9 SEQ GAP plus a T GAP. Fix on its own branch: `seq` backwards ⇒ new segment + `FW REBOOT` event; `int1_edges` backwards ⇒ carry counter deltas, zero baseline; reboots count as a fault.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.

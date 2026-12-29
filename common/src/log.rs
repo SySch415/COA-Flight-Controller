@@ -4,7 +4,7 @@
 //! page boundary; the unused tail stays 0xFF. All fields are little-endian.
 //! The header and every record end with `crc16` over the preceding bytes.
 
-use crate::packet::crc16;
+use crate::{BaroSample, ImuSample, packet::crc16};
 
 pub const PAGE_LEN: usize = 256;
 pub const MAGIC: [u8; 4] = *b"COAL";
@@ -316,6 +316,24 @@ impl Record {
         };
         Ok((rec, n))
     }
+
+    pub fn from_imu(sample: &ImuSample) -> Self {
+        Self::Imu {
+            seq: sample.seq,
+            t_us: sample.t_us as u32,
+            gyro: sample.gyro,
+            accel: sample.accel,
+        }
+    }
+
+    pub fn from_baro(sample: &BaroSample) -> Self {
+        Self::Baro {
+            seq: sample.seq,
+            t_us: sample.t_us as u32,
+            pressure: sample.raw.pressure,
+            temp: sample.raw.temp_log(),
+        }
+    }
 }
 
 /// One flash page being filled with records.
@@ -360,6 +378,65 @@ impl Page {
 
     pub fn clear(&mut self) {
         *self = Self::new();
+    }
+}
+
+pub struct Search {
+    low: u32,
+    high: u32,
+}
+
+impl Search {
+    pub const fn new(pages: u32) -> Self {
+        Self {
+            // header(0) + 1 for first data page
+            low: 1,
+            high: pages,
+        }
+    }
+
+    pub fn probe(&self) -> Option<u32> {
+        (self.low < self.high).then(|| self.low + (self.high - self.low) / 2)
+    }
+
+    pub fn record(&mut self, used: bool) {
+        if let Some(mid) = self.probe() {
+            match used {
+                true => self.low = mid + 1,
+                false => self.high = mid,
+            }
+        }
+    }
+
+    pub fn end(&self) -> u32 {
+        self.low
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogState {
+    Ready { end: u32 },
+    Full,
+    NeedsErase(Reason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Blank,
+    Corrupt(Error),
+    Mismatch,
+}
+
+pub fn classify(header_page: &[u8], end: u32, pages: u32, current: &Header) -> LogState {
+    if is_erased(header_page) {
+        LogState::NeedsErase(Reason::Blank)
+    } else {
+        match Header::decode(header_page) {
+            Ok(h) if h != *current => LogState::NeedsErase(Reason::Mismatch),
+            Err(e) => LogState::NeedsErase(Reason::Corrupt(e)),
+            Ok(_) if end == pages => LogState::Full,
+            Ok(_) => LogState::Ready { end },
+        }
     }
 }
 
@@ -590,5 +667,209 @@ mod tests {
         assert_eq!(Header::decode(&p), Err(Error::Crc));
 
         assert_eq!(Header::decode(&[ERASED; PAGE_LEN]), Err(Error::Magic));
+    }
+
+    /// Runs a search over `pages` with pages `1..end` used. Returns (end, probes).
+    fn search(pages: u32, end: u32) -> (u32, u32) {
+        let mut s = Search::new(pages);
+        let mut probes = 0;
+        while let Some(p) = s.probe() {
+            assert!((1..pages).contains(&p), "probe {p} outside data pages");
+            s.record(p < end);
+            probes += 1;
+        }
+        (s.end(), probes)
+    }
+
+    #[test]
+    fn search_finds_every_end() {
+        // 1 = empty, 64 = full.
+        for end in 1..=64 {
+            assert_eq!(search(64, end).0, end);
+        }
+    }
+
+    #[test]
+    fn search_full_chip_is_logarithmic() {
+        let pages = 16 * 1024 * 1024 / PAGE_LEN as u32;
+        for end in [1, 2, 3, pages / 2, pages - 1, pages] {
+            let (found, probes) = search(pages, end);
+            assert_eq!(found, end);
+            assert!(probes <= 16, "end {end}: {probes} probes");
+        }
+    }
+
+    #[test]
+    fn search_record_after_done_is_noop() {
+        let mut s = Search::new(8);
+        while s.probe().is_some() {
+            s.record(true);
+        }
+        s.record(false);
+        assert_eq!(s.end(), 8);
+    }
+
+    #[test]
+    fn search_counts_torn_page_as_used() {
+        // Pages 1..3 full, page 4 torn by a power cut (one bit cleared at the end).
+        let mut flash = [[ERASED; PAGE_LEN]; 8];
+        for page in &mut flash[1..4] {
+            page.fill(0x00);
+        }
+        flash[4][PAGE_LEN - 1] = 0xFE;
+        assert!(!is_erased(&flash[4]));
+
+        let mut s = Search::new(8);
+        while let Some(p) = s.probe() {
+            s.record(!is_erased(&flash[p as usize]));
+        }
+        assert_eq!(s.end(), 5); // torn page skipped, never reprogrammed
+    }
+
+    const PAGES: u32 = 64;
+
+    fn current() -> Header {
+        Header {
+            fw_version: *b"2bf975d\0",
+            imu_freq_fine: -12,
+            imu_config: [0x09, 0x09, 0x0C, 0x03],
+            baro_config: [0x60, 0xBD, 0x03, 0x00],
+        }
+    }
+
+    #[test]
+    fn classify_valid_header_is_ready_or_full() {
+        let page = current().encode();
+        for end in [1, 2, PAGES - 1] {
+            assert_eq!(
+                classify(&page, end, PAGES, &current()),
+                LogState::Ready { end }
+            );
+        }
+        assert_eq!(classify(&page, PAGES, PAGES, &current()), LogState::Full);
+    }
+
+    #[test]
+    fn classify_blank_header_needs_erase() {
+        // Fresh chip, or erase cut before the header was written (data may remain).
+        let page = [ERASED; PAGE_LEN];
+        for end in [1, 10, PAGES] {
+            assert_eq!(
+                classify(&page, end, PAGES, &current()),
+                LogState::NeedsErase(Reason::Blank)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_corrupt_header_needs_erase() {
+        let good = current().encode();
+        let corrupt = |p: &[u8]| classify(p, 10, PAGES, &current());
+
+        let mut p = good;
+        p[0] = b'X';
+        assert_eq!(
+            corrupt(&p),
+            LogState::NeedsErase(Reason::Corrupt(Error::Magic))
+        );
+
+        let mut p = good;
+        p[4] = 2;
+        assert_eq!(
+            corrupt(&p),
+            LogState::NeedsErase(Reason::Corrupt(Error::Version(2)))
+        );
+
+        let mut p = good;
+        p[10] ^= 0x80;
+        assert_eq!(
+            corrupt(&p),
+            LogState::NeedsErase(Reason::Corrupt(Error::Crc))
+        );
+    }
+
+    #[test]
+    fn classify_torn_header_needs_erase() {
+        // Header program cut partway: the tail, CRC included, is still erased.
+        let mut p = current().encode();
+        p[12..].fill(ERASED);
+        assert_eq!(
+            classify(&p, 1, PAGES, &current()),
+            LogState::NeedsErase(Reason::Corrupt(Error::Crc))
+        );
+    }
+
+    #[test]
+    fn classify_mismatch_needs_erase() {
+        let mut others = [current(); 4];
+        others[0].fw_version = *b"beaabb6+";
+        others[1].imu_freq_fine = -11;
+        others[2].imu_config[0] = 0x08;
+        others[3].baro_config[2] = 0x02;
+        for h in others {
+            let page = h.encode();
+            // Mismatch wins over both empty and full.
+            for end in [1, 10, PAGES] {
+                assert_eq!(
+                    classify(&page, end, PAGES, &current()),
+                    LogState::NeedsErase(Reason::Mismatch),
+                    "{h:?} end {end}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn from_imu_truncates_time_and_drops_temp() {
+        let s = ImuSample {
+            seq: 0x0102_0304,
+            t_us: 0x0000_0001_DEAD_BEEF,
+            temp: 1234,
+            gyro: [1, -2, i16::MAX],
+            accel: [-4, 5, i16::MIN],
+        };
+        assert_eq!(
+            Record::from_imu(&s),
+            Record::Imu {
+                seq: 0x0102_0304,
+                t_us: 0xDEAD_BEEF,
+                gyro: [1, -2, i16::MAX],
+                accel: [-4, 5, i16::MIN],
+            }
+        );
+    }
+
+    #[test]
+    fn from_baro_truncates_time_and_scales_temp() {
+        let s = BaroSample {
+            seq: 7,
+            t_us: u64::from(u32::MAX) + 5,
+            raw: crate::bmp581::Raw {
+                pressure: 0x00FF_FFFF,
+                temp: -10 * 65536 - 32768,
+            },
+        };
+        assert_eq!(
+            Record::from_baro(&s),
+            Record::Baro {
+                seq: 7,
+                t_us: 4,
+                pressure: 0x00FF_FFFF,
+                temp: -10 * 256 - 128,
+            }
+        );
+    }
+
+    #[test]
+    fn converted_records_fill_a_page_exactly() {
+        let mut page = Page::new();
+        let imu = Record::from_imu(&ImuSample::default());
+        for _ in 0..10 {
+            assert!(page.push(&imu));
+        }
+        assert!(!page.push(&imu));
+        let baro = Record::from_baro(&BaroSample::default());
+        assert!(page.push(&baro));
+        assert!(!page.push(&baro));
     }
 }

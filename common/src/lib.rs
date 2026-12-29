@@ -11,8 +11,6 @@ pub mod packet;
 pub mod w25q;
 
 /// One raw IMU sample, as read from the LSM6DSV320X output registers.
-/// Values are left as raw counts; scaling to dps / g happens elsewhere so the
-/// log keeps exactly what the sensor produced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImuSample {
     /// Increments by 1 per INT1 edge; a gap means a failed read.
@@ -27,11 +25,24 @@ pub struct ImuSample {
     pub accel: [i16; 3],
 }
 
-impl ImuSample {
-    /// Number of samples missing between `prev` and `self`.
-    /// `wrapping_sub` keeps this correct when `seq` rolls over at u32::MAX.
-    pub fn gap_since(&self, prev: &ImuSample) -> u32 {
-        self.seq.wrapping_sub(prev.seq).wrapping_sub(1)
+impl Sequenced for ImuSample {
+    fn seq(&self) -> u32 {
+        self.seq
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BaroSample {
+    /// increments per baro_int edge
+    pub seq: u32,
+    pub t_us: u64,
+    // raw pressure and temp data
+    pub raw: bmp581::Raw,
+}
+
+impl Sequenced for BaroSample {
+    fn seq(&self) -> u32 {
+        self.seq
     }
 }
 
@@ -86,6 +97,56 @@ impl WakeStats {
             }
         }
         *prev_us = Some(now_us);
+    }
+}
+
+/// Per-channel counters. Producer: `record_send`; consumer: `record_recv`.
+pub struct QueueStats {
+    /// Samples lost to a full channel.
+    pub drops: AtomicU32,
+    /// Most samples queued at once.
+    pub hwm: AtomicU32,
+    /// Samples missing in the received seq.
+    pub gaps: AtomicU32,
+}
+
+impl Default for QueueStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QueueStats {
+    pub const fn new() -> Self {
+        Self {
+            drops: AtomicU32::new(0),
+            hwm: AtomicU32::new(0),
+            gaps: AtomicU32::new(0),
+        }
+    }
+
+    /// `len`: channel length right after the send.
+    pub fn record_send(&self, sent: bool, len: usize) {
+        if sent {
+            self.hwm.fetch_max(len as u32, Ordering::Relaxed);
+        } else {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_recv<T: Sequenced + Copy>(&self, prev: &mut Option<T>, sample: &T) {
+        if let Some(p) = prev {
+            self.gaps.fetch_add(sample.gap_since(p), Ordering::Relaxed);
+        }
+        *prev = Some(*sample);
+    }
+}
+
+pub trait Sequenced {
+    fn seq(&self) -> u32;
+
+    fn gap_since(&self, prev: &Self) -> u32 {
+        self.seq().wrapping_sub(prev.seq()).wrapping_sub(1)
     }
 }
 
@@ -156,25 +217,81 @@ mod tests {
         assert_eq!(w.gaps.load(Ordering::Relaxed), 0);
     }
 
-    fn s(seq: u32) -> ImuSample {
-        ImuSample {
+    fn check_gaps<T: Sequenced>(make: impl Fn(u32) -> T) {
+        assert_eq!(make(11).gap_since(&make(10)), 0);
+        assert_eq!(make(13).gap_since(&make(10)), 2);
+        assert_eq!(make(0).gap_since(&make(u32::MAX)), 0);
+    }
+
+    #[test]
+    fn imu_gaps() {
+        check_gaps(|seq| ImuSample {
             seq,
             ..Default::default()
+        });
+    }
+
+    #[test]
+    fn baro_gaps() {
+        check_gaps(|seq| BaroSample {
+            seq,
+            ..Default::default()
+        });
+    }
+
+    fn load(a: &AtomicU32) -> u32 {
+        a.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn send_tracks_high_water_mark() {
+        let q = QueueStats::new();
+        q.record_send(true, 3);
+        q.record_send(true, 7);
+        q.record_send(true, 2);
+        assert_eq!(load(&q.hwm), 7);
+        assert_eq!(load(&q.drops), 0);
+    }
+
+    #[test]
+    fn failed_send_counts_drop_not_hwm() {
+        let q = QueueStats::new();
+        q.record_send(true, 4);
+        q.record_send(false, 64);
+        q.record_send(false, 64);
+        assert_eq!(load(&q.drops), 2);
+        assert_eq!(load(&q.hwm), 4);
+    }
+
+    #[test]
+    fn recv_counts_missing_samples() {
+        let q = QueueStats::new();
+        let mut prev = None;
+        for seq in [5, 6, 9, 10] {
+            q.record_recv(
+                &mut prev,
+                &BaroSample {
+                    seq,
+                    ..Default::default()
+                },
+            );
         }
+        assert_eq!(load(&q.gaps), 2);
+        assert_eq!(prev.map(|s| s.seq), Some(10));
     }
 
     #[test]
-    fn consecutive_samples_have_no_gap() {
-        assert_eq!(s(11).gap_since(&s(10)), 0);
-    }
-
-    #[test]
-    fn gap_counts_missing_samples() {
-        assert_eq!(s(13).gap_since(&s(10)), 2);
-    }
-
-    #[test]
-    fn gap_survives_wraparound() {
-        assert_eq!(s(0).gap_since(&s(u32::MAX)), 0);
+    fn first_recv_sets_prev_only() {
+        let q = QueueStats::new();
+        let mut prev = None;
+        q.record_recv(
+            &mut prev,
+            &ImuSample {
+                seq: 1000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(load(&q.gaps), 0);
+        assert!(prev.is_some());
     }
 }

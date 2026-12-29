@@ -15,6 +15,7 @@ embassy-stm32 = { version = "0.6.0", features = [
     "memory-x",
     "time-driver-any",
     "exti",
+    "unstable-pac",    # RCC_CSR reset flags
 ] }
 embassy-executor = { version = "0.10.0", features = [
     "platform-cortex-m",
@@ -45,6 +46,8 @@ panic-probe = { version = "1.0", features = ["print-defmt"] }
 load-test = ["dep:embassy-futures"]
 
 nor-test = []
+
+timer-load = []
 
 [profile.dev]
 opt-level = "s" # optimized debug

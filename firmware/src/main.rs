@@ -71,6 +71,11 @@ async fn main(spawner: Spawner) {
     let mut board = Board::new(p);
     info!("COA firmware up, {}", env!("FW_VERSION"));
 
+    // Bits 25..31: BOR, PIN, POR, SFT, IWDG, WWDG, LPWR. Sticky until RMVF; embassy never clears them.
+    let reset_flags = embassy_stm32::pac::RCC.csr().read().0 & 0xFE00_0000;
+    embassy_stm32::pac::RCC.csr().modify(|w| w.set_rmvf(true));
+    info!("reset flags {=u32:#010x}", reset_flags);
+
     let freq_fine = match imu::configure(&mut board.imu_spi).await {
         Ok(freq_fine) => {
             info!("IMU: configured (2000 dps, 16 g, 960 Hz, DRDY->INT1)");
@@ -214,7 +219,7 @@ async fn main(spawner: Spawner) {
     // Consumer first, so the channel is drained from the first sample.
     // Thread mode, same executor as main.
     spawner.spawn(unwrap!(stream::stream_task(board.stream_tx, freq_fine)));
-    spawner.spawn(unwrap!(logger::logger_task(nor, header, boot)));
+    spawner.spawn(unwrap!(logger::logger_task(nor, header, boot, reset_flags)));
     spawner.spawn(unwrap!(cmd::cmd_task(board.cmd_rx)));
 
     // dummy cpu load

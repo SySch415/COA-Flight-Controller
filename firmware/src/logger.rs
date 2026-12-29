@@ -92,6 +92,8 @@ struct Logger {
     last_result: u8,
     buf: log::Page,
     next_status: Instant,
+    /// RCC_CSR at boot, bits 25..31; arg of every START event.
+    reset_flags: u32,
 }
 
 impl Logger {
@@ -281,6 +283,7 @@ pub async fn logger_task(
     main_nor: W25q<NorSpi>,
     main_header: Option<log::Header>,
     main_boot: Option<log::LogState>,
+    reset_flags: u32,
 ) {
     let mut prev_imu = None;
     let mut prev_baro = None;
@@ -300,6 +303,7 @@ pub async fn logger_task(
         last_result: packet::RESULT_NONE,
         buf: log::Page::new(),
         next_status: Instant::now() + Duration::from_secs(1),
+        reset_flags,
     };
 
     loop {

@@ -425,7 +425,9 @@ pub enum Reason {
     Blank,
     Corrupt(Error),
     /// Written by another build; still readable up to `end`.
-    Mismatch { end: u32 },
+    Mismatch {
+        end: u32,
+    },
 }
 
 pub fn classify(header_page: &[u8], end: u32, pages: u32, current: &Header) -> LogState {

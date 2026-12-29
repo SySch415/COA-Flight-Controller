@@ -36,7 +36,6 @@ pub enum DumpItem {
     End(u32),
 }
 
-/// Raw pages, no framing. Both ends run in thread mode.
 pub static DUMP: Channel<PanicRawMutex, DumpItem, 2> = Channel::new();
 
 pub static LOG_STATE: AtomicU8 = AtomicU8::new(0);
@@ -271,7 +270,11 @@ impl Logger {
             Err(e) => {
                 self.state = State::Unavailable;
                 self.last_result = packet::RESULT_ERROR;
-                error!("LOG: dump read error at page {} -- {}", next, Debug2Format(&e));
+                error!(
+                    "LOG: dump read error at page {} -- {}",
+                    next,
+                    Debug2Format(&e)
+                );
             }
         }
     }

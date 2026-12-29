@@ -6,17 +6,25 @@
 //! Payload = type (u8) + body + CRC-16/CCITT-FALSE (LE) over type + body.
 //! All multi-byte fields are little-endian.
 
-use crate::ImuSample;
+use crate::{ImuSample, log::PAGE_LEN};
 
 pub const TYPE_SAMPLE: u8 = 0x01;
 pub const TYPE_STATUS: u8 = 0x02;
+pub const TYPE_PAGE: u8 = 0x03;
+pub const TYPE_DUMP_END: u8 = 0x04;
 pub const CMD_ERASE: u8 = 0x10;
 pub const CMD_START: u8 = 0x11;
+pub const CMD_STOP: u8 = 0x12;
+pub const CMD_DUMP: u8 = 0x13;
 
 /// Sample body: seq u32, t_us u32, temp i16, gyro 3×i16, accel 3×i16.
 const SAMPLE_BODY_LEN: usize = 22;
 /// Status body: 15 × u32, freq_fine i8, log_state u8, log_page u32, cmd_count, last_cmd, last_result u8.
 const STATUS_BODY_LEN: usize = 15 * 4 + 1 + 1 + 4 + 3;
+/// Page body: page u32, raw NOR page.
+const PAGE_BODY_LEN: usize = 4 + PAGE_LEN;
+/// Dump end body: pages sent u32.
+const DUMP_END_BODY_LEN: usize = 4;
 
 pub const CMD_FRAME_LEN: usize = frame_len(0);
 
@@ -26,12 +34,16 @@ const fn payload_len(body: usize) -> usize {
 }
 /// COBS adds 1 byte per 254 input bytes (min 1), plus the 0x00 delimiter.
 const fn frame_len(body: usize) -> usize {
-    payload_len(body) + 1 + 1
+    let p = payload_len(body);
+    p + p / 254 + 1 + 1
 }
 
 pub const SAMPLE_FRAME_LEN: usize = frame_len(SAMPLE_BODY_LEN);
 pub const STATUS_FRAME_LEN: usize = frame_len(STATUS_BODY_LEN);
-const MAX_PAYLOAD_LEN: usize = payload_len(STATUS_BODY_LEN);
+/// Upper bound: zeros in the page shorten the frame.
+pub const PAGE_FRAME_LEN: usize = frame_len(PAGE_BODY_LEN);
+pub const DUMP_END_FRAME_LEN: usize = frame_len(DUMP_END_BODY_LEN);
+const MAX_PAYLOAD_LEN: usize = payload_len(PAGE_BODY_LEN);
 
 pub const LOG_STATE_UNAVAILABLE: u8 = 0;
 pub const LOG_STATE_NEEDS_ERASE: u8 = 1;
@@ -39,6 +51,7 @@ pub const LOG_STATE_READY: u8 = 2;
 pub const LOG_STATE_FULL: u8 = 3;
 pub const LOG_STATE_ERASING: u8 = 4;
 pub const LOG_STATE_LOGGING: u8 = 5;
+pub const LOG_STATE_DUMPING: u8 = 6;
 
 pub const RESULT_NONE: u8 = 0;
 pub const RESULT_PENDING: u8 = 1;
@@ -83,6 +96,14 @@ pub struct Status {
 pub enum Packet {
     Sample(ImuSample),
     Status(Status),
+    Page {
+        page: u32,
+        data: [u8; PAGE_LEN],
+    },
+    /// Pages 0..pages were sent.
+    DumpEnd {
+        pages: u32,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,6 +122,8 @@ pub enum DecodeError {
 pub enum Command {
     Erase,
     Start,
+    Stop,
+    Dump,
 }
 
 /// CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR.
@@ -293,6 +316,31 @@ pub fn encode_status(s: &Status, out: &mut [u8; STATUS_FRAME_LEN]) -> usize {
     finish(&mut p, out)
 }
 
+/// Returns frame length, delimiter included; varies with the zeros in `data`.
+pub fn encode_page(page: u32, data: &[u8; PAGE_LEN], out: &mut [u8; PAGE_FRAME_LEN]) -> usize {
+    let mut p = [0u8; payload_len(PAGE_BODY_LEN)];
+    let mut w = Writer {
+        buf: &mut p,
+        pos: 0,
+    };
+    w.u8(TYPE_PAGE);
+    w.u32(page);
+    w.bytes(data);
+    finish(&mut p, out)
+}
+
+/// Returns frame length, delimiter included.
+pub fn encode_dump_end(pages: u32, out: &mut [u8; DUMP_END_FRAME_LEN]) -> usize {
+    let mut p = [0u8; payload_len(DUMP_END_BODY_LEN)];
+    let mut w = Writer {
+        buf: &mut p,
+        pos: 0,
+    };
+    w.u8(TYPE_DUMP_END);
+    w.u32(pages);
+    finish(&mut p, out)
+}
+
 /// `frame` excludes the delimiter. Sample `t_us` is the low 32 bits only.
 pub fn decode(frame: &[u8]) -> Result<Packet, DecodeError> {
     let mut p = [0u8; MAX_PAYLOAD_LEN];
@@ -347,7 +395,14 @@ pub fn decode(frame: &[u8]) -> Result<Packet, DecodeError> {
             last_cmd: r.u8(),
             last_result: r.u8(),
         })),
-        TYPE_SAMPLE | TYPE_STATUS => Err(DecodeError::Length),
+        TYPE_PAGE if n == payload_len(PAGE_BODY_LEN) => Ok(Packet::Page {
+            page: r.u32(),
+            data: r.take(),
+        }),
+        TYPE_DUMP_END if n == payload_len(DUMP_END_BODY_LEN) => {
+            Ok(Packet::DumpEnd { pages: r.u32() })
+        }
+        TYPE_SAMPLE | TYPE_STATUS | TYPE_PAGE | TYPE_DUMP_END => Err(DecodeError::Length),
         t => Err(DecodeError::UnknownType(t)),
     }
 }
@@ -358,6 +413,8 @@ pub fn encode_command(c: Command, out: &mut [u8; CMD_FRAME_LEN]) -> usize {
     p[0] = match c {
         Command::Erase => CMD_ERASE,
         Command::Start => CMD_START,
+        Command::Stop => CMD_STOP,
+        Command::Dump => CMD_DUMP,
     };
     finish(&mut p, out)
 }
@@ -375,6 +432,8 @@ pub fn decode_command(frame: &[u8]) -> Result<Command, DecodeError> {
     match payl[0] {
         CMD_ERASE => Ok(Command::Erase),
         CMD_START => Ok(Command::Start),
+        CMD_STOP => Ok(Command::Stop),
+        CMD_DUMP => Ok(Command::Dump),
         t => Err(DecodeError::UnknownType(t)),
     }
 }
@@ -545,6 +604,68 @@ mod tests {
         assert_eq!(decode(&f[..n - 1]), Err(DecodeError::Length));
     }
 
+    fn encode_pg(page: u32, data: &[u8; PAGE_LEN]) -> ([u8; PAGE_FRAME_LEN], usize) {
+        let mut f = [0u8; PAGE_FRAME_LEN];
+        let n = encode_page(page, data, &mut f);
+        (f, n)
+    }
+
+    #[test]
+    fn page_roundtrip() {
+        let mut data = [0u8; PAGE_LEN];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * 7) as u8; // zeros, 0xFF and everything between
+        }
+        let (f, n) = encode_pg(0x0001_0203, &data);
+        assert!(n <= PAGE_FRAME_LEN);
+        assert!(!f[..n - 1].contains(&0));
+        assert_eq!(f[n - 1], 0);
+        assert_eq!(
+            decode(&f[..n - 1]),
+            Ok(Packet::Page {
+                page: 0x0001_0203,
+                data
+            })
+        );
+    }
+
+    #[test]
+    fn erased_page_needs_the_longest_frame() {
+        // No zeros in the first 254 payload bytes: COBS needs a second code byte.
+        let data = [0xFF; PAGE_LEN];
+        let (f, n) = encode_pg(0x0101_0101, &data);
+        assert_eq!(n, PAGE_FRAME_LEN);
+        assert_eq!(
+            decode(&f[..n - 1]),
+            Ok(Packet::Page {
+                page: 0x0101_0101,
+                data
+            })
+        );
+    }
+
+    #[test]
+    fn page_corrupted_byte_is_rejected() {
+        let (mut f, n) = encode_pg(5, &[0xFF; PAGE_LEN]);
+        f[200] ^= 0x01;
+        assert_eq!(decode(&f[..n - 1]), Err(DecodeError::Crc));
+    }
+
+    #[test]
+    fn page_wrong_length_is_rejected() {
+        let (f, n) = raw_frame(&[TYPE_PAGE, 1, 2, 3, 4, 5]);
+        assert_eq!(decode(&f[..n - 1]), Err(DecodeError::Length));
+    }
+
+    #[test]
+    fn dump_end_roundtrip() {
+        let mut f = [0u8; DUMP_END_FRAME_LEN];
+        let n = encode_dump_end(6265, &mut f);
+        assert_eq!(n, DUMP_END_FRAME_LEN);
+        assert!(!f[..n - 1].contains(&0));
+        assert_eq!(decode(&f[..n - 1]), Ok(Packet::DumpEnd { pages: 6265 }));
+    }
+
     fn encode_cmd(c: Command) -> [u8; CMD_FRAME_LEN] {
         let mut f = [0u8; CMD_FRAME_LEN];
         assert_eq!(encode_command(c, &mut f), CMD_FRAME_LEN);
@@ -556,11 +677,13 @@ mod tests {
         // Pinned for tools/stream.py.
         assert_eq!(encode_cmd(Command::Erase), [0x04, 0x10, 0xC1, 0xF3, 0x00]);
         assert_eq!(encode_cmd(Command::Start), [0x04, 0x11, 0xE0, 0xE3, 0x00]);
+        assert_eq!(encode_cmd(Command::Stop), [0x04, 0x12, 0x83, 0xD3, 0x00]);
+        assert_eq!(encode_cmd(Command::Dump), [0x04, 0x13, 0xA2, 0xC3, 0x00]);
     }
 
     #[test]
     fn command_roundtrip() {
-        for c in [Command::Erase, Command::Start] {
+        for c in [Command::Erase, Command::Start, Command::Stop, Command::Dump] {
             let f = encode_cmd(c);
             assert_eq!(decode_command(&f[..CMD_FRAME_LEN - 1]), Ok(c));
         }

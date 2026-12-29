@@ -6,6 +6,7 @@
     python3 tools/stream.py --record run.bin         # also save raw bytes
     python3 tools/stream.py --file run.bin           # replay a recording
     python3 tools/stream.py --send erase             # send a command, then keep streaming
+    python3 tools/stream.py --dump log.bin           # dump the NOR log to a page image
 
 Wire format: see common/src/packet.rs. Frame = COBS(payload) + 0x00,
 payload = type u8 + body + CRC-16/CCITT-FALSE (LE). Standard library only.
@@ -22,6 +23,13 @@ import tty
 
 TYPE_SAMPLE = 0x01
 TYPE_STATUS = 0x02
+TYPE_PAGE = 0x03
+TYPE_DUMP_END = 0x04
+PAGE_LEN = 256
+# type, page, data, crc
+PAGE = struct.Struct(f"<BI{PAGE_LEN}sH")
+# type, pages sent, crc
+DUMP_END = struct.Struct("<BIH")
 # type, seq, t_us (low 32 bits), temp, gyro xyz, accel xyz, crc
 SAMPLE = struct.Struct("<BIIh3h3hH")
 # type, 15 × u32, freq_fine i8, log_state u8, log_page u32, cmd_count, last_cmd, last_result u8, crc
@@ -50,11 +58,15 @@ STATUS_FIELDS = (
     "last_result",
 )
 # common/src/packet.rs LOG_STATE_*, CMD_*, RESULT_*.
-LOG_STATES = ("unavailable", "needs erase", "ready", "full", "erasing", "logging")
-COMMANDS = {0x10: "erase", 0x11: "start"}
+LOG_STATES = ("unavailable", "needs erase", "ready", "full", "erasing", "logging", "dumping")
+COMMANDS = {0x10: "erase", 0x11: "start", 0x12: "stop", 0x13: "dump"}
 CMD_CODES = {v: k for k, v in COMMANDS.items()}
 REPLY_TIMEOUT = 3.0  # s without a cmd_count change after sending = lost
 RESULTS = ("none", "pending", "ok", "rejected", "error")
+RESULT_REJECTED = 3
+RESULT_ERROR = 4
+DUMP_STALL = 3.0  # s without a page frame = dump stopped
+FINAL_WAIT = 1.5  # s after the end frame to wait for the status showing the result
 # Any increase during a run fails it.
 FAULT_COUNTERS = (
     "int1_timeouts",
@@ -91,11 +103,22 @@ def crc16(data: bytes) -> int:
 
 
 def cobs_encode(data: bytes) -> bytes:
-    """Encode one payload, no delimiter. Payloads here are < 254 bytes."""
-    out = bytearray()
-    for block in data.split(b"\x00"):
-        out.append(len(block) + 1)
-        out += block
+    """Encode one payload, no delimiter. Same output as the Rust encoder."""
+    out = bytearray([0])
+    code_idx, code = 0, 1
+    for b in data:
+        if b == 0:
+            out[code_idx] = code
+            code_idx, code = len(out), 1
+            out.append(0)
+        else:
+            out.append(b)
+            code += 1
+            if code == 0xFF:  # 254 data bytes: block full, no implied zero
+                out[code_idx] = code
+                code_idx, code = len(out), 1
+                out.append(0)
+    out[code_idx] = code
     return bytes(out)
 
 
@@ -126,7 +149,7 @@ def cobs_decode(data: bytes) -> bytes:
 
 
 def decode(frame: bytes) -> tuple:
-    """Frame without delimiter -> ("sample" | "status", dict)."""
+    """Frame without delimiter -> ("sample" | "status" | "page" | "dump_end", dict)."""
     payload = cobs_decode(frame)
     if len(payload) < 3:
         raise DecodeError(f"length {len(payload)}")
@@ -149,6 +172,16 @@ def decode(frame: bytes) -> tuple:
             raise DecodeError(f"length {len(payload)}")
         values = STATUS.unpack(payload)[1:-1]
         return "status", dict(zip(STATUS_FIELDS, values))
+    if typ == TYPE_PAGE:
+        if len(payload) != PAGE.size:
+            raise DecodeError(f"length {len(payload)}")
+        _, page, data, _ = PAGE.unpack(payload)
+        return "page", {"page": page, "data": data}
+    if typ == TYPE_DUMP_END:
+        if len(payload) != DUMP_END.size:
+            raise DecodeError(f"length {len(payload)}")
+        _, pages, _ = DUMP_END.unpack(payload)
+        return "dump_end", {"pages": pages}
     raise DecodeError(f"type 0x{typ:02x}")
 
 
@@ -223,6 +256,79 @@ class Sender:
             self.timed_out = True
             return f"NO REPLY to {self.cmd} after {REPLY_TIMEOUT:.0f} s (frame lost before the logger)"
         return None
+
+
+def ranges(nums: list) -> str:
+    """[1, 2, 3, 7] -> "1-3, 7"."""
+    out = []
+    for n in nums:
+        if out and out[-1][1] == n - 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ", ".join(f"{a}-{b}" if a != b else f"{a}" for a, b in out)
+
+
+class Dump:
+    """Collects page frames until the dump end frame."""
+
+    def __init__(self):
+        self.pages = {}
+        self.dupes = 0
+        self.end = None  # pages sent, from the end frame
+        self.end_at = None
+        self.final = None  # first status after the end frame
+        self.failed = None
+        self.first_at = None
+        self.last_at = None
+
+    def add_page(self, page: int, data: bytes, now: float):
+        if page in self.pages:
+            self.dupes += 1
+        self.pages[page] = data
+        self.first_at = self.first_at or now
+        self.last_at = now
+
+    def finish(self, pages: int, now: float):
+        self.end = pages
+        self.end_at = now
+
+    def on_status(self, st: dict, sender: Sender):
+        if self.end is not None:
+            self.final = st
+            return
+        if (
+            sender.replied
+            and st["last_cmd"] == CMD_CODES["dump"]
+            and st["last_result"] in (RESULT_REJECTED, RESULT_ERROR)
+        ):
+            self.failed = f"dump {name(RESULTS, st['last_result'])} (log {name(LOG_STATES, st['log_state'])})"
+
+    def check(self, now: float, sender: Sender):
+        if sender.timed_out:
+            self.failed = "no reply"
+        elif self.last_at is not None and self.end is None and now - self.last_at > DUMP_STALL:
+            self.failed = f"no page for {DUMP_STALL:.0f} s"
+
+    def done(self, now: float) -> bool:
+        if self.failed is not None:
+            return True
+        return self.end is not None and (
+            self.final is not None or now - self.end_at > FINAL_WAIT
+        )
+
+    def missing(self) -> list:
+        if self.end is None:
+            return []
+        return [p for p in range(self.end) if p not in self.pages]
+
+    def image(self) -> bytes:
+        return b"".join(self.pages[p] for p in range(self.end))
+
+    def progress(self, now: float) -> str:
+        span = (self.last_at or now) - (self.first_at or now)
+        rate = (len(self.pages) - 1) / span if span else 0.0
+        return f"dump: {len(self.pages)} pages, {rate:.0f} pages/s"
 
 
 class Checker:
@@ -335,7 +441,7 @@ def open_tty(path: str, baud: int) -> int:
     return fd
 
 
-def run(read, checker: Checker, seconds, record, warmup, sender=None):
+def run(read, checker: Checker, seconds, record, warmup, sender=None, dump=None):
     """Read until EOF or `seconds`. Frames in the first `warmup` s are discarded:
     the ST-LINK bridge can deliver stale buffered bytes right after the port opens."""
     buf = bytearray()
@@ -353,7 +459,7 @@ def run(read, checker: Checker, seconds, record, warmup, sender=None):
             if record and not warming:
                 record.write(chunk)
             buf += chunk
-        while (end := buf.find(0)) >= 0:
+        while not (dump and dump.done(now)) and (end := buf.find(0)) >= 0:
             frame, buf = bytes(buf[:end]), buf[end + 1 :]
             if not synced or warming:
                 synced = True
@@ -364,19 +470,37 @@ def run(read, checker: Checker, seconds, record, warmup, sender=None):
                 checker.error(str(e).split(":")[0].split()[0])
                 continue
             if kind == "sample":
+                if dump and dump.pages:
+                    continue  # firmware pauses samples during a dump
                 for ev in checker.add(value):
                     print(ev, flush=True)
+            elif kind == "page":
+                if dump:
+                    dump.add_page(value["page"], value["data"], now)
+            elif kind == "dump_end":
+                if dump:
+                    dump.finish(value["pages"], now)
             else:
                 checker.add_status(value)
                 lines = [cmd_event(prev_status, value)]
                 prev_status = value
                 if sender:
                     lines.append(sender.on_status(value, now))
+                if dump:
+                    dump.on_status(value, sender)
                 for line in filter(None, lines):
                     print(line, flush=True)
         if sender and (line := sender.check_timeout(now)):
             print(line, flush=True)
-        if now - last_print >= 1.0 and checker.prev is not None:
+        if dump:
+            dump.check(now, sender)
+            if dump.done(now):
+                break
+        if dump and dump.pages:
+            if now - last_print >= 1.0:
+                last_print = now
+                print(f"{dump.progress(now)} | {log_summary(checker.status_last)}", flush=True)
+        elif now - last_print >= 1.0 and checker.prev is not None:
             last_print = now
             t = checker.prev["t"]
             live = ""
@@ -403,17 +527,25 @@ def main():
     ap.add_argument("--warmup", type=float, default=1.0, help="discard the first N s (stale data)")
     ap.add_argument("--file", help="replay a raw recording instead of the port")
     ap.add_argument("--record", help="save raw bytes to this file")
-    ap.add_argument("--send", choices=CMD_CODES, help="send one command after warm-up")
+    ap.add_argument(
+        "--send",
+        choices=[c for c in CMD_CODES if c != "dump"],
+        help="send one command after warm-up",
+    )
     ap.add_argument("--yes", action="store_true", help="skip the erase confirmation")
+    ap.add_argument("--dump", metavar="FILE", help="dump the NOR log to a page image")
     args = ap.parse_args()
-    if args.send and args.file:
-        ap.error("--send needs the port, not --file")
+    if (args.send or args.dump) and args.file:
+        ap.error("--send/--dump need the port, not --file")
+    if args.send and args.dump:
+        ap.error("--dump sends its own command")
     if args.send == "erase" and not args.yes:
         if input("Erase the whole log? [y/N] ").strip().lower() != "y":
             sys.exit("not sent")
 
     checker = Checker()
     sender = None
+    dump = Dump() if args.dump else None
     record = open(args.record, "wb") if args.record else None
     try:
         if args.file:
@@ -427,10 +559,10 @@ def main():
                 ready, _, _ = select.select([fd], [], [], 0.5)
                 return os.read(fd, 4096) if ready else None
 
-            if args.send:
-                sender = Sender(args.send, lambda b: os.write(fd, b))
+            if args.send or args.dump:
+                sender = Sender(args.send or "dump", lambda b: os.write(fd, b))
             try:
-                run(read_port, checker, args.seconds, record, args.warmup, sender)
+                run(read_port, checker, args.seconds, record, args.warmup, sender, dump)
             finally:
                 os.close(fd)
     except KeyboardInterrupt:
@@ -441,10 +573,26 @@ def main():
     print("final: " + checker.summary())
     print("       " + checker.fw_summary())
     print("       " + log_summary(checker.status_last))
+    dump_bad = dump is not None and not write_dump(dump, args.dump)
     host_bad = checker.seq_gaps or checker.t_gaps or checker.errors
     fw_bad = any(checker.fw_faults().values())
     cmd_bad = sender is not None and not sender.replied
-    sys.exit(1 if (host_bad or fw_bad or cmd_bad) else 0)
+    sys.exit(1 if (host_bad or fw_bad or cmd_bad or dump_bad) else 0)
+
+
+def write_dump(dump: Dump, path: str) -> bool:
+    """Writes the image only if every page 0..end arrived."""
+    if dump.end is None:
+        print(f"dump: incomplete ({dump.failed or 'stopped'}), {len(dump.pages)} pages, not written")
+        return False
+    missing = dump.missing()
+    if missing:
+        print(f"dump: {len(missing)} of {dump.end} pages missing ({ranges(missing)}), not written")
+        return False
+    with open(path, "wb") as f:
+        f.write(dump.image())
+    print(f"dump: {dump.end} pages -> {path} ({dump.end * PAGE_LEN / 1024:.0f} KiB), {dump.dupes} dupes")
+    return True
 
 
 if __name__ == "__main__":

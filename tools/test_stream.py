@@ -3,9 +3,17 @@
 import pytest
 
 from stream import (
+    CMD_CODES,
+    PAGE_LEN,
     REPLY_TIMEOUT,
+    STATUS,
+    STATUS_FIELDS,
+    TYPE_DUMP_END,
+    TYPE_PAGE,
+    TYPE_STATUS,
     Checker,
     DecodeError,
+    Dump,
     Sender,
     cmd_event,
     cobs_decode,
@@ -15,6 +23,8 @@ from stream import (
     decode_sample,
     encode_command,
     log_summary,
+    ranges,
+    run,
 )
 
 # Frames captured from the firmware (od dump, delimiter stripped).
@@ -199,12 +209,123 @@ def test_encode_command_matches_rust_frames():
     # common::packet command_known_frames, plus the leading resync 0x00.
     assert encode_command("erase") == bytes.fromhex("00 04 10 c1 f3 00")
     assert encode_command("start") == bytes.fromhex("00 04 11 e0 e3 00")
+    assert encode_command("stop") == bytes.fromhex("00 04 12 83 d3 00")
+    assert encode_command("dump") == bytes.fromhex("00 04 13 a2 c3 00")
 
 
 def test_cobs_encode_roundtrip():
-    for data in [b"", b"\x00", b"\x11\x22\x00\x33", b"\x00\x00", bytes(range(1, 200))]:
-        assert cobs_decode(cobs_encode(data)) == data
-        assert 0 not in cobs_encode(data)
+    long_runs = [b"\x01" * 253, b"\x01" * 254, b"\x01" * 255, b"\x01" * 600, b"\xff" * 300 + b"\x00"]
+    for data in [b"", b"\x00", b"\x11\x22\x00\x33", b"\x00\x00", bytes(range(1, 200)), *long_runs]:
+        enc = cobs_encode(data)
+        assert 0 not in enc
+        assert cobs_decode(enc) == data
+
+
+def test_cobs_encode_matches_rust_block_split():
+    # Rust cobs_encode closes a block after 254 data bytes and starts a new code byte.
+    assert cobs_encode(b"\x01" * 254) == b"\xff" + b"\x01" * 254 + b"\x01"
+
+
+def frame(type_and_body: bytes) -> bytes:
+    """Frame with a valid CRC, delimiter included."""
+    payload = type_and_body + crc16(type_and_body).to_bytes(2, "little")
+    return cobs_encode(payload) + b"\x00"
+
+
+def page_frame(page: int, data: bytes) -> bytes:
+    return frame(bytes([TYPE_PAGE]) + page.to_bytes(4, "little") + data)
+
+
+def end_frame(pages: int) -> bytes:
+    return frame(bytes([TYPE_DUMP_END]) + pages.to_bytes(4, "little"))
+
+
+def test_decode_page_and_end():
+    data = bytes(range(256))
+    assert decode(page_frame(7, data)[:-1]) == ("page", {"page": 7, "data": data})
+    assert decode(end_frame(6265)[:-1]) == ("dump_end", {"pages": 6265})
+
+
+def test_erased_page_frame_is_longest():
+    # common::packet PAGE_FRAME_LEN = 266, delimiter included.
+    assert len(page_frame(0x01010101, b"\xff" * PAGE_LEN)) == 266
+
+
+def test_page_wrong_length_is_rejected():
+    with pytest.raises(DecodeError):
+        decode(frame(bytes([TYPE_PAGE, 1, 2, 3]))[:-1])
+
+
+def test_ranges():
+    assert ranges([1, 2, 3, 7, 9, 10]) == "1-3, 7, 9-10"
+    assert ranges([]) == ""
+
+
+def test_dump_image_in_page_order():
+    d = Dump()
+    for p in (2, 0, 1, 1):
+        d.add_page(p, bytes([p]) * PAGE_LEN, 0.0)
+    d.finish(3, 0.0)
+    assert d.missing() == []
+    assert d.dupes == 1
+    assert d.image() == b"\x00" * PAGE_LEN + b"\x01" * PAGE_LEN + b"\x02" * PAGE_LEN
+
+
+def test_dump_reports_missing_pages():
+    d = Dump()
+    for p in (0, 3):
+        d.add_page(p, b"\xff" * PAGE_LEN, 0.0)
+    d.finish(5, 0.0)
+    assert d.missing() == [1, 2, 4]
+
+
+def dump_run(chunks):
+    """Runs `run` over byte chunks with a dump sender; returns (dump, checker, sent)."""
+    sent = []
+    it = iter(chunks + [b""])
+    checker, dump = Checker(), Dump()
+    run(lambda: next(it), checker, None, None, 0, Sender("dump", sent.append), dump)
+    return dump, checker, sent
+
+
+def test_run_collects_dump_until_end():
+    _, st = decode(STATUS_FRAME)
+    status = STATUS_FRAME + b"\x00"
+    replied = status_with(st, cmd_count=st["cmd_count"] + 1)
+    pages = b"".join(page_frame(p, bytes([p]) * PAGE_LEN) for p in range(3))
+    final = status_with(st, cmd_count=st["cmd_count"] + 1, last_cmd=CMD_CODES["dump"], last_result=2)
+    after = page_frame(99, b"\x00" * PAGE_LEN)  # past the final status: never read
+    dump, checker, sent = dump_run(
+        [b"\x01\x00", status, replied, pages, end_frame(3) + final + after]
+    )
+    assert sent == [encode_command("dump")]
+    assert dump.end == 3 and dump.missing() == [] and 99 not in dump.pages
+    assert dump.final["last_result"] == 2
+    assert checker.status_last == dump.final
+    assert checker.errors == {}
+
+
+def test_dump_done_waits_for_final_status():
+    d = Dump()
+    d.finish(3, 10.0)
+    assert not d.done(10.5)
+    assert d.done(10.0 + 2.0)  # no status: give up after FINAL_WAIT
+
+
+def test_run_stops_on_rejected_dump():
+    _, st = decode(STATUS_FRAME)
+    rejected = status_with(
+        st, cmd_count=st["cmd_count"] + 1, last_cmd=CMD_CODES["dump"], last_result=3
+    )
+    dump, _, _ = dump_run([b"\x01\x00", STATUS_FRAME + b"\x00", rejected])
+    assert dump.failed.startswith("dump rejected")
+    assert dump.end is None
+
+
+def status_with(st: dict, **changes) -> bytes:
+    """Status frame with some fields changed, delimiter included."""
+    v = {**st, **changes}
+    return frame(STATUS.pack(TYPE_STATUS, *(v[k] for k in STATUS_FIELDS), 0)[:-2])
 
 
 def test_cmd_event_only_on_change():

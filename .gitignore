@@ -7,3 +7,4 @@ __pycache__/
 
 # Run logs and large captures; commit summaries in docs/, not raw dumps
 *.log
+*.bin

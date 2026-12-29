@@ -265,7 +265,7 @@ def test_dump_image_in_page_order():
     d = Dump()
     for p in (2, 0, 1, 1):
         d.add_page(p, bytes([p]) * PAGE_LEN, 0.0)
-    d.end = 3
+    d.finish(3, 0.0)
     assert d.missing() == []
     assert d.dupes == 1
     assert d.image() == b"\x00" * PAGE_LEN + b"\x01" * PAGE_LEN + b"\x02" * PAGE_LEN
@@ -275,7 +275,7 @@ def test_dump_reports_missing_pages():
     d = Dump()
     for p in (0, 3):
         d.add_page(p, b"\xff" * PAGE_LEN, 0.0)
-    d.end = 5
+    d.finish(5, 0.0)
     assert d.missing() == [1, 2, 4]
 
 
@@ -293,11 +293,23 @@ def test_run_collects_dump_until_end():
     status = STATUS_FRAME + b"\x00"
     replied = status_with(st, cmd_count=st["cmd_count"] + 1)
     pages = b"".join(page_frame(p, bytes([p]) * PAGE_LEN) for p in range(3))
-    after = page_frame(99, b"\x00" * PAGE_LEN)  # past the end frame: never read
-    dump, checker, sent = dump_run([b"\x01\x00", status, replied, pages, end_frame(3) + after])
+    final = status_with(st, cmd_count=st["cmd_count"] + 1, last_cmd=CMD_CODES["dump"], last_result=2)
+    after = page_frame(99, b"\x00" * PAGE_LEN)  # past the final status: never read
+    dump, checker, sent = dump_run(
+        [b"\x01\x00", status, replied, pages, end_frame(3) + final + after]
+    )
     assert sent == [encode_command("dump")]
     assert dump.end == 3 and dump.missing() == [] and 99 not in dump.pages
+    assert dump.final["last_result"] == 2
+    assert checker.status_last == dump.final
     assert checker.errors == {}
+
+
+def test_dump_done_waits_for_final_status():
+    d = Dump()
+    d.finish(3, 10.0)
+    assert not d.done(10.5)
+    assert d.done(10.0 + 2.0)  # no status: give up after FINAL_WAIT
 
 
 def test_run_stops_on_rejected_dump():

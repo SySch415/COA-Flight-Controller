@@ -66,6 +66,7 @@ RESULTS = ("none", "pending", "ok", "rejected", "error")
 RESULT_REJECTED = 3
 RESULT_ERROR = 4
 DUMP_STALL = 3.0  # s without a page frame = dump stopped
+FINAL_WAIT = 1.5  # s after the end frame to wait for the status showing the result
 # Any increase during a run fails it.
 FAULT_COUNTERS = (
     "int1_timeouts",
@@ -275,6 +276,8 @@ class Dump:
         self.pages = {}
         self.dupes = 0
         self.end = None  # pages sent, from the end frame
+        self.end_at = None
+        self.final = None  # first status after the end frame
         self.failed = None
         self.first_at = None
         self.last_at = None
@@ -286,7 +289,14 @@ class Dump:
         self.first_at = self.first_at or now
         self.last_at = now
 
+    def finish(self, pages: int, now: float):
+        self.end = pages
+        self.end_at = now
+
     def on_status(self, st: dict, sender: Sender):
+        if self.end is not None:
+            self.final = st
+            return
         if (
             sender.replied
             and st["last_cmd"] == CMD_CODES["dump"]
@@ -300,8 +310,12 @@ class Dump:
         elif self.last_at is not None and self.end is None and now - self.last_at > DUMP_STALL:
             self.failed = f"no page for {DUMP_STALL:.0f} s"
 
-    def done(self) -> bool:
-        return self.end is not None or self.failed is not None
+    def done(self, now: float) -> bool:
+        if self.failed is not None:
+            return True
+        return self.end is not None and (
+            self.final is not None or now - self.end_at > FINAL_WAIT
+        )
 
     def missing(self) -> list:
         if self.end is None:
@@ -445,7 +459,7 @@ def run(read, checker: Checker, seconds, record, warmup, sender=None, dump=None)
             if record and not warming:
                 record.write(chunk)
             buf += chunk
-        while not (dump and dump.done()) and (end := buf.find(0)) >= 0:
+        while not (dump and dump.done(now)) and (end := buf.find(0)) >= 0:
             frame, buf = bytes(buf[:end]), buf[end + 1 :]
             if not synced or warming:
                 synced = True
@@ -465,7 +479,7 @@ def run(read, checker: Checker, seconds, record, warmup, sender=None, dump=None)
                     dump.add_page(value["page"], value["data"], now)
             elif kind == "dump_end":
                 if dump:
-                    dump.end = value["pages"]
+                    dump.finish(value["pages"], now)
             else:
                 checker.add_status(value)
                 lines = [cmd_event(prev_status, value)]
@@ -480,7 +494,7 @@ def run(read, checker: Checker, seconds, record, warmup, sender=None, dump=None)
             print(line, flush=True)
         if dump:
             dump.check(now, sender)
-            if dump.done():
+            if dump.done(now):
                 break
         if dump and dump.pages:
             if now - last_print >= 1.0:

@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use common::packet::{self, Command};
+use common::packet::{self, Command, RESULT_OK, RESULT_PENDING};
 use common::w25q::{Error, PAGE_CNT, PAGE_LEN, W25q};
 use common::{BaroSample, ImuSample, QueueStats};
 use defmt::{Debug2Format, error, info, warn};
@@ -30,6 +30,7 @@ pub static BARO: Queue<BaroSample, BARO_DEPTH> = Queue::new();
 
 pub static COMMANDS: Channel<PanicRawMutex, Command, 4> = Channel::new();
 
+#[allow(clippy::large_enum_variant)] // no heap
 pub enum DumpItem {
     Page(u32, [u8; PAGE_LEN]),
     /// Pages 0..n were sent.
@@ -171,6 +172,31 @@ impl Logger {
                     _ => self.last_result = packet::RESULT_ERROR,
                 }
             }
+            (
+                Command::Dump,
+                State::Ready { end }
+                | State::NeedsErase {
+                    dump_end: Some(end),
+                },
+            ) => {
+                info!("LOG: Dumping");
+                self.resume = self.state;
+                self.state = State::Dumping { next: 0, end };
+                self.last_result = RESULT_PENDING;
+            }
+            (Command::Dump, State::Full) => {
+                info!("LOG: Dumping");
+                self.resume = self.state;
+                self.state = State::Dumping {
+                    next: 0,
+                    end: PAGE_CNT,
+                };
+                self.last_result = RESULT_PENDING;
+            }
+            (Command::Stop, State::Dumping { .. }) => {
+                self.state = self.resume;
+                self.last_result = RESULT_OK;
+            }
             (c, s) => {
                 self.last_result = packet::RESULT_REJECTED;
                 warn!("LOG: {} rejected in state {} ", Debug2Format(&c), s)
@@ -311,6 +337,7 @@ impl Logger {
             State::NeedsErase { .. } => (packet::LOG_STATE_NEEDS_ERASE, 0),
             State::Erasing { .. } => (packet::LOG_STATE_ERASING, 0),
             State::Logging { page } => (packet::LOG_STATE_LOGGING, page),
+            State::Dumping { next, .. } => (packet::LOG_STATE_DUMPING, next),
         };
 
         LOG_STATE.store(code, Ordering::Relaxed);

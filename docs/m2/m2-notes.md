@@ -18,7 +18,7 @@ In progress.
 | 5b3  | Logger: records → page buffer → NOR page program; NOR polled on IMU arrivals, no `Timer` loop                                        | Done                       |
 | 5b4  | Log events: START (arg = reset flags), 1 Hz `Status` record; flash-full event dropped (end page shows it)                            | Done                       |
 | 5c1  | Commands on USART3 RX: erase (writes header last) / start; logging stopped after any reset                                           | Done                       |
-| 5c2  | Commands: stop / dump                                                                                                                |                            |
+| 5c2  | Commands: stop / dump                                                                                                                | Done                       |
 | 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) | Done                       |
 | 6    | Rust dump tool in `tools/`                                                                                                           |                            |
 | 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                   |                            |
@@ -189,7 +189,16 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **Status record:** every 1 s while logging: last IMU `seq` and die temp, `t_us`, IMU timeouts/read errors, baro read errors + INT timeouts, logger queue drops, per-second queue hwm. `flash_errors` stays 0 (a NOR error ends logging). ~0.2 % of the log.
 - **hwm ownership:** `stats.hwm` is reset by `swap(0)`, so it can have only one reader. `logger_task` swaps it once per second in every state and publishes `LOG_IMU_HWM` / `LOG_BARO_HWM`; the stream status frame reads those.
 - **Header mismatch after reflash:** `fw_version` is part of the header, so every new build boots in `NeedsErase(Mismatch)` and needs an erase before logging. Intended: one log, one build.
-- **Hardware (2026-12-28):** RESET → ready; stream hwm updates in every state. Record contents unverified until the dump tool (6).
+- **Hardware (2026-12-28):** RESET → ready; stream hwm updates in every state. Record contents checked in the 5c2 dump below.
+
+## Stop and dump (step 5c2, 2026-12-28)
+
+- **Stop:** from `Logging` only. Logs STOP, programs the partial page (tail stays 0xFF), then `Ready { end }`; `Full` if that was the last page.
+- **Dump:** from `Ready`, `Full`, or `NeedsErase` after a header mismatch (`Reason::Mismatch { end }`), so a log from an older build can be dumped after a reflash. `Dumping { next, end }` reads one page per logger pass when the `DUMP` channel has room, then sends `End` and returns to the previous state. `stop` aborts it.
+- **Transport:** `DUMP` carries raw `(page, [u8; 256])`, no framing. The stream task sends `PAGE` (0x03) / `DUMP_END` (0x04) frames and drops samples while dumping. Both ends run in thread mode, so the channel uses a no-op lock: no interrupt masking while 260 B items are copied. `frame_len` now counts COBS code bytes past 254 (page frame 266 B).
+- **Host:** `stream.py --dump FILE` writes the page image only if pages 0..end all arrived, and waits for the status showing the result.
+- **Hardware:** stop at page 3413; dump 3413 pages at 334 pages/s (UART limit ~346), 0 missing, all fw counters +0, hwm 1. Mismatch dump of the previous build's log (20392 pages) also complete.
+- **Image check (scratch script):** `run.bin`: header CRC ok, 0 record CRC errors, 0 IMU/baro seq gaps, START on page 1, STOP on the last page, STOP seq − START seq = IMU record count (34029), 945.2 Hz / 50.1 Hz, 36 Status records 1 s apart. `old.bin`: two sessions (RESET then `start`), the second appended right after the last programmed page.
 
 ## Carry forward
 
@@ -206,5 +215,6 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **Reset in flight:** M2 keeps logging stopped after any reset until `start`. In flight that loses the rest of the flight after a brownout or watchdog reset. Flight policy: if armed/flying before the reset (flag in backup-domain RAM), resume at `find_end` immediately. The mechanism (header + `find_end`) already supports it.
 - **Log capacity:** ~12 min at current rates; step 7's 10-min run leaves ~2 min. Size the flight profile (pre-launch idle, decimation, or bigger flash) before the PCB order is final.
 - **NOR wake shift:** re-check the first-wake-after-program slow wakes on the PCB capture. The I-cache stays on (flash wait states make it essential). To confirm the cause, one diagnostic capture with it off; if the budget ever needs it, place the IMU wake path in ITCM RAM.
+- **SD dump on the PCB:** 1-bit SDMMC1 is its own peripheral, so an SD writer task replaces the stream task as the `DUMP` consumer; the logger doesn't change and the file is the same page image. SDMMC1 CK = PC12 and CMD = PD2 are the breadboard NOR's SPI3 MOSI and CS: the PCB NOR must use other pins. Check the pins against the datasheet AF table.
 - **`stream.py` across a board reset:** `fw` deltas go negative (last − first), and the `seq` drop reads as one ~4e9 SEQ GAP plus a T GAP. Fix on its own branch: `seq` backwards ⇒ new segment + `FW REBOOT` event; `int1_edges` backwards ⇒ carry counter deltas, zero baseline; reboots count as a fault.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.

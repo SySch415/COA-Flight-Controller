@@ -65,7 +65,7 @@ F722RE (LQFP64): SPI1–3 only (SPI4/5 pins are on ports E/F/H), I2C1–3, USART
 | Other USART      | GNSS                                      | DMA ring buffer                                                          |
 
 - No spare SPI. Next device: baro to I2C, or NOR to QUADSPI (pins on RE unverified).
-- microSD in SDMMC 4-bit mode collides with the NOR pins (SDMMC1 = PC8–12, PD2); use SPI mode on SPI3.
+- microSD on SDMMC1 in 1-bit mode (CK PC12, CMD PD2, D0 PC8); the NOR moves off those pins.
 - EXTI budget: IMU line 12, radio DIO1 + BUSY, baro INT. Lines 5–9 and 10–15 share a vector each.
 - Fallback: F722VE (LQFP100) adds SPI4 on port E (PE11–14 or PE2/4/5/6), same pins as the breadboard baro.
 

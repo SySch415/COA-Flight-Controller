@@ -381,6 +381,8 @@ pub fn decode_command(frame: &[u8]) -> Result<Command, DecodeError> {
     match payl[0] {
         CMD_ERASE => Ok(Command::Erase),
         CMD_START => Ok(Command::Start),
+        CMD_STOP => Ok(Command::Stop),
+        CMD_DUMP => Ok(Command::Dump),
         t => Err(DecodeError::UnknownType(t)),
     }
 }

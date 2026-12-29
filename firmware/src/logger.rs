@@ -135,20 +135,27 @@ impl Logger {
                 })
                 .await;
             }
-            (Command::Stop, State::Logging { page }) => {
-                self.last_result = packet::RESULT_PENDING;
+            (Command::Stop, State::Logging { .. }) => {
                 info!("LOG: Stopping");
-                if !self.buf.is_empty() {
-                    self.buf.clear();
-                }
                 self.log(Record::Event {
                     seq: last_imu.map_or(0, |s| s.seq),
                     t_us: last_imu.map_or(0, |s| s.t_us as u32),
                     code: log::EVENT_STOP,
-                    arg: self.reset_flags,
+                    arg: 0,
                 })
                 .await;
-                self.state = State::Ready { end: page };
+                if !self.buf.is_empty()
+                    && let State::Logging { page } = self.state
+                {
+                    self.flush(page).await;
+                }
+                if let State::Logging { page } = self.state {
+                    self.state = State::Ready { end: page };
+                }
+                match self.state {
+                    State::Ready { .. } | State::Full => self.last_result = packet::RESULT_OK,
+                    _ => self.last_result = packet::RESULT_ERROR,
+                }
             }
             (c, s) => {
                 self.last_result = packet::RESULT_REJECTED;

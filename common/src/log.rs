@@ -424,7 +424,8 @@ pub enum LogState {
 pub enum Reason {
     Blank,
     Corrupt(Error),
-    Mismatch,
+    /// Written by another build; still readable up to `end`.
+    Mismatch { end: u32 },
 }
 
 pub fn classify(header_page: &[u8], end: u32, pages: u32, current: &Header) -> LogState {
@@ -432,7 +433,7 @@ pub fn classify(header_page: &[u8], end: u32, pages: u32, current: &Header) -> L
         LogState::NeedsErase(Reason::Blank)
     } else {
         match Header::decode(header_page) {
-            Ok(h) if h != *current => LogState::NeedsErase(Reason::Mismatch),
+            Ok(h) if h != *current => LogState::NeedsErase(Reason::Mismatch { end }),
             Err(e) => LogState::NeedsErase(Reason::Corrupt(e)),
             Ok(_) if end == pages => LogState::Full,
             Ok(_) => LogState::Ready { end },
@@ -812,7 +813,7 @@ mod tests {
             for end in [1, 10, PAGES] {
                 assert_eq!(
                     classify(&page, end, PAGES, &current()),
-                    LogState::NeedsErase(Reason::Mismatch),
+                    LogState::NeedsErase(Reason::Mismatch { end }),
                     "{h:?} end {end}"
                 );
             }

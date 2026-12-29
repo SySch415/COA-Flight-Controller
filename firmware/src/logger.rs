@@ -11,7 +11,7 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Delay, Duration, Instant, with_timeout};
 use embedded_hal_async::spi::SpiDevice;
 
-use common::log::{self, LogState, Record};
+use common::log::{self, LogState, Reason, Record};
 
 use crate::board::NorSpi;
 use crate::{baro, imu};
@@ -29,6 +29,15 @@ pub static IMU: Queue<ImuSample, IMU_DEPTH> = Queue::new();
 pub static BARO: Queue<BaroSample, BARO_DEPTH> = Queue::new();
 
 pub static COMMANDS: Channel<PanicRawMutex, Command, 4> = Channel::new();
+
+pub enum DumpItem {
+    Page(u32, [u8; PAGE_LEN]),
+    /// Pages 0..n were sent.
+    End(u32),
+}
+
+/// Raw pages, no framing. Both ends run in thread mode.
+pub static DUMP: Channel<PanicRawMutex, DumpItem, 2> = Channel::new();
 
 pub static LOG_STATE: AtomicU8 = AtomicU8::new(0);
 pub static CMD_CNT: AtomicU8 = AtomicU8::new(0);
@@ -70,7 +79,9 @@ impl<T, const N: usize> Queue<T, N> {
 #[derive(Clone, Copy, defmt::Format)]
 enum State {
     Unavailable,
-    NeedsErase,
+    NeedsErase {
+        dump_end: Option<u32>,
+    },
     Ready {
         end: u32,
     },
@@ -81,6 +92,10 @@ enum State {
     },
     Logging {
         page: u32,
+    },
+    Dumping {
+        next: u32,
+        end: u32,
     },
 }
 
@@ -93,8 +108,8 @@ struct Logger {
     last_result: u8,
     buf: log::Page,
     next_status: Instant,
-    /// RCC_CSR at boot, bits 25..31; arg of every START event.
     reset_flags: u32,
+    resume: State,
 }
 
 impl Logger {
@@ -106,7 +121,7 @@ impl Logger {
             Command::Dump => packet::CMD_DUMP,
         };
         match (cmd, self.state) {
-            (Command::Erase, State::Ready { .. } | State::NeedsErase | State::Full) => {
+            (Command::Erase, State::Ready { .. } | State::NeedsErase { .. } | State::Full) => {
                 match self.nor.chip_erase().await {
                     Ok(()) => {
                         self.last_result = packet::RESULT_PENDING;
@@ -182,7 +197,7 @@ impl Logger {
             Ok(true) => {
                 if Instant::now() > deadline {
                     self.last_result = packet::RESULT_ERROR;
-                    self.state = State::NeedsErase;
+                    self.state = State::NeedsErase { dump_end: None };
                     error!("LOG: error -- past deadline");
                 } else {
                     self.state = State::Erasing {
@@ -193,7 +208,7 @@ impl Logger {
             }
             Ok(false) => {
                 let Some(h) = self.header else {
-                    self.state = State::NeedsErase;
+                    self.state = State::NeedsErase { dump_end: None };
                     self.last_result = packet::RESULT_ERROR;
                     error!("LOG: no header to write");
                     return;
@@ -205,21 +220,58 @@ impl Logger {
                         info!("LOG: Erased");
                     }
                     Ok(s) => {
-                        self.state = State::NeedsErase;
+                        self.state = State::NeedsErase { dump_end: None };
                         self.last_result = packet::RESULT_ERROR;
                         error!("LOG: header check failed -- {}", Debug2Format(&s));
                     }
                     Err(e) => {
-                        self.state = State::NeedsErase;
+                        self.state = State::NeedsErase { dump_end: None };
                         self.last_result = packet::RESULT_ERROR;
                         error!("LOG: header write error -- {}", Debug2Format(&e));
                     }
                 }
             }
             Err(e) => {
-                self.state = State::NeedsErase;
+                self.state = State::NeedsErase { dump_end: None };
                 self.last_result = packet::RESULT_ERROR;
                 error!("LOG: error -- {}", Debug2Format(&e));
+            }
+        }
+    }
+
+    /// One page per pass, only when the consumer has room, so the loop never waits on it.
+    async fn dump_step(&mut self) {
+        let State::Dumping { next, end } = self.state else {
+            return;
+        };
+
+        if next == end {
+            if DUMP.try_send(DumpItem::End(end)).is_ok() {
+                self.state = self.resume;
+                self.last_result = packet::RESULT_OK;
+                info!("LOG: Dumped {} pages", end);
+            }
+            return;
+        }
+
+        if DUMP.is_full() {
+            return;
+        }
+
+        let mut page = [0u8; PAGE_LEN];
+        match self.nor.read(next * PAGE_LEN as u32, &mut page).await {
+            Ok(()) => {
+                // Only this task sends, so the room checked above is still there.
+                let _ = DUMP.try_send(DumpItem::Page(next, page));
+                self.state = State::Dumping {
+                    next: next + 1,
+                    end,
+                };
+            }
+            Err(e) => {
+                self.state = State::Unavailable;
+                self.last_result = packet::RESULT_ERROR;
+                error!("LOG: dump read error at page {} -- {}", next, Debug2Format(&e));
             }
         }
     }
@@ -253,7 +305,7 @@ impl Logger {
             State::Ready { end } => (packet::LOG_STATE_READY, end),
             State::Full => (packet::LOG_STATE_FULL, PAGE_CNT),
             State::Unavailable => (packet::LOG_STATE_UNAVAILABLE, 0),
-            State::NeedsErase => (packet::LOG_STATE_NEEDS_ERASE, 0),
+            State::NeedsErase { .. } => (packet::LOG_STATE_NEEDS_ERASE, 0),
             State::Erasing { .. } => (packet::LOG_STATE_ERASING, 0),
             State::Logging { page } => (packet::LOG_STATE_LOGGING, page),
         };
@@ -356,7 +408,10 @@ pub async fn logger_task(
     let init_state = match (main_header, main_boot) {
         (Some(_), Some(LogState::Ready { end })) => State::Ready { end },
         (Some(_), Some(LogState::Full)) => State::Full,
-        (Some(_), Some(LogState::NeedsErase(_))) => State::NeedsErase,
+        (Some(_), Some(LogState::NeedsErase(Reason::Mismatch { end }))) => State::NeedsErase {
+            dump_end: Some(end),
+        },
+        (Some(_), Some(LogState::NeedsErase(_))) => State::NeedsErase { dump_end: None },
         (_, _) => State::Unavailable,
     };
 
@@ -370,6 +425,7 @@ pub async fn logger_task(
         buf: log::Page::new(),
         next_status: Instant::now() + Duration::from_secs(1),
         reset_flags,
+        resume: init_state,
     };
 
     loop {
@@ -387,6 +443,7 @@ pub async fn logger_task(
             logger.handle(cmd, prev_imu).await;
         }
         logger.erase_step().await;
+        logger.dump_step().await;
         logger.status_step(prev_imu).await;
         logger.publish();
     }

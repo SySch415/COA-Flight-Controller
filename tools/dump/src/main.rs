@@ -1,0 +1,86 @@
+//! Converts a NOR log page image (from `stream.py --dump` or the SD card) to CSV.
+//!
+//! Image: raw 256 B pages, page 0 = header, then data pages in order, no framing.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use common::log::{Header, PAGE_LEN};
+
+const USAGE: &str = "usage: coa-dump <image>";
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String> {
+    let image = args.next().ok_or(USAGE)?;
+    if let Some(extra) = args.next() {
+        return Err(format!("unexpected argument: {extra}\n{USAGE}"));
+    }
+    Ok(image.into())
+}
+
+/// Git hash, zero-padded to 8 bytes by the firmware.
+fn fw_version(h: &Header) -> String {
+    let n = h
+        .fw_version
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(h.fw_version.len());
+    String::from_utf8_lossy(&h.fw_version[..n]).into_owned()
+}
+
+fn run(image: PathBuf) -> Result<(), String> {
+    let img = std::fs::read(&image).map_err(|e| format!("{}: {e}", image.display()))?;
+    let page0 = img.get(..PAGE_LEN).ok_or("image shorter than one page")?;
+    let header = Header::decode(page0).map_err(|e| format!("header: {e:?}"))?;
+    println!(
+        "fw {}  imu {:02X?} freq_fine {}  baro {:02X?}",
+        fw_version(&header),
+        header.imu_config,
+        header.imu_freq_fine,
+        header.baro_config
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match parse_args(std::env::args().skip(1)).and_then(run) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Result<PathBuf, String> {
+        parse_args(a.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn one_image_arg() {
+        assert_eq!(args(&["log.bin"]).unwrap(), PathBuf::from("log.bin"));
+        assert!(args(&[]).is_err());
+        assert!(args(&["a.bin", "b.bin"]).is_err());
+    }
+
+    #[test]
+    fn fw_version_stops_at_padding() {
+        let h = Header {
+            fw_version: *b"6d6bc14\0",
+            ..Header::default()
+        };
+        assert_eq!(fw_version(&h), "6d6bc14");
+    }
+
+    #[test]
+    fn fw_version_full_width() {
+        let h = Header {
+            fw_version: *b"6d6bc14+",
+            ..Header::default()
+        };
+        assert_eq!(fw_version(&h), "6d6bc14+");
+    }
+}

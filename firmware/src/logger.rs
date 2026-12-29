@@ -34,6 +34,9 @@ pub static CMD_CNT: AtomicU8 = AtomicU8::new(0);
 pub static LAST_CMD: AtomicU8 = AtomicU8::new(0);
 pub static LAST_RESULT: AtomicU8 = AtomicU8::new(0);
 pub static LOG_PAGE: AtomicU32 = AtomicU32::new(0);
+/// Queue high-water marks over the last second. `logger_task` is the only one that resets `stats.hwm`.
+pub static LOG_IMU_HWM: AtomicU32 = AtomicU32::new(0);
+pub static LOG_BARO_HWM: AtomicU32 = AtomicU32::new(0);
 
 pub struct Queue<T, const N: usize> {
     ch: Channel<CriticalSectionRawMutex, T, N>,
@@ -88,6 +91,7 @@ struct Logger {
     cmd_count: u8,
     last_result: u8,
     buf: log::Page,
+    next_status: Instant,
 }
 
 impl Logger {
@@ -295,6 +299,7 @@ pub async fn logger_task(
         cmd_count: 0,
         last_result: packet::RESULT_NONE,
         buf: log::Page::new(),
+        next_status: Instant::now() + Duration::from_secs(1),
     };
 
     loop {

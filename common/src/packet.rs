@@ -12,6 +12,8 @@ pub const TYPE_SAMPLE: u8 = 0x01;
 pub const TYPE_STATUS: u8 = 0x02;
 pub const CMD_ERASE: u8 = 0x10;
 pub const CMD_START: u8 = 0x11;
+pub const CMD_STOP: u8 = 0x12;
+pub const CMD_DUMP: u8 = 0x13;
 
 /// Sample body: seq u32, t_us u32, temp i16, gyro 3×i16, accel 3×i16.
 const SAMPLE_BODY_LEN: usize = 22;
@@ -101,6 +103,8 @@ pub enum DecodeError {
 pub enum Command {
     Erase,
     Start,
+    Stop,
+    Dump,
 }
 
 /// CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR.
@@ -358,6 +362,8 @@ pub fn encode_command(c: Command, out: &mut [u8; CMD_FRAME_LEN]) -> usize {
     p[0] = match c {
         Command::Erase => CMD_ERASE,
         Command::Start => CMD_START,
+        Command::Stop => CMD_STOP,
+        Command::Dump => CMD_DUMP,
     };
     finish(&mut p, out)
 }

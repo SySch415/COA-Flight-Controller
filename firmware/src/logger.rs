@@ -102,6 +102,8 @@ impl Logger {
         self.last_cmd = match cmd {
             Command::Erase => packet::CMD_ERASE,
             Command::Start => packet::CMD_START,
+            Command::Stop => packet::CMD_STOP,
+            Command::Dump => packet::CMD_DUMP,
         };
         match (cmd, self.state) {
             (Command::Erase, State::Ready { .. } | State::NeedsErase | State::Full) => {
@@ -132,6 +134,21 @@ impl Logger {
                     arg: self.reset_flags,
                 })
                 .await;
+            }
+            (Command::Stop, State::Logging { page }) => {
+                self.last_result = packet::RESULT_PENDING;
+                info!("LOG: Stopping");
+                if !self.buf.is_empty() {
+                    self.buf.clear();
+                }
+                self.log(Record::Event {
+                    seq: last_imu.map_or(0, |s| s.seq),
+                    t_us: last_imu.map_or(0, |s| s.t_us as u32),
+                    code: log::EVENT_STOP,
+                    arg: self.reset_flags,
+                })
+                .await;
+                self.state = State::Ready { end: page };
             }
             (c, s) => {
                 self.last_result = packet::RESULT_REJECTED;

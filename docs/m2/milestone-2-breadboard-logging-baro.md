@@ -79,7 +79,7 @@ The channels between tasks must be sized so that a worst-case page-program stall
 | 6   | Power-cut recovery    | Cut power mid-log; ≤ 1 page lost; a record is accepted only if CRC passes, `seq` = previous + 1, and `t_us` increases |
 | 7   | Flash full            | Fill the flash completely → logging stops cleanly, flag is set, no wraparound                                         |
 | 8   | Baro rate             | Measured rate within M-7 (20–100 Hz); zero baro seq/timestamp gaps                                                    |
-| 9   | Baro characterization | 60 s static capture → noise in Pa and m, compared against requirement M-7                                             |
+| 9   | Baro characterization | 60 s static capture → noise in Pa and m (informative: M-7 sets no noise target; set it in M5)                         |
 | 10  | Driver tests          | BMP581 driver unit tests pass on the host                                                                             |
 | 11  | Dump tooling          | Rust dump tool → CSV → Python plots of IMU, baro, and timing                                                          |
 

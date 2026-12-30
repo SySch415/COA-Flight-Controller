@@ -208,6 +208,14 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **CSV:** `header.csv`, `sN_{imu,baro,status,events}.csv`. Raw values, `t_us` unwrapped to u64. Written even on FAIL.
 - **Results:** `run.bin` PASS (1 session, stopped). `old.bin` PASS (2 sessions, no STOP). Edited copies of `run.bin`: flipped bit → torn + 9 IMU missing, FAIL; erased page → hole, FAIL; cut mid-log, with or without a torn last page → PASS; truncated file or bad header → exit 2.
 
+## Test runs (step 7, 2026-12-30)
+
+- **Power cut, first try (`cut.bin`):** FAIL. 3 torn pages in the last 3 s before the USB unplug (pages 11726, 11754, 11891), each a page program cut short: first N bytes correct, rest still 0xFF. 2 IMU gaps and 1 baro gap from the records lost on them. Re-dump byte-identical, so the fault is in the flash, not the read path. Cause not found (cable/board touched before the cut).
+- **Power cut, clean (`cutAB.bin` s1, crit 6):** PASS. Cable pulled at the PC end, hands off. 121006 IMU / 6420 baro, 0 gaps, 0 torn. Loss not measurable from the UART recording: it ends ~93 ms before the log (data pins break before VBUS, ST-LINK buffering), so the bound is by design: the unwritten RAM page, ≤ 10 IMU records.
+- **Disturbance test (`cutAB.bin` s2):** USB cable wiggle at 30–40 s, breadboard tap at 60–70 s, then `stop`. PASS, 0 torn. The `cut.bin` tears did not reproduce.
+- **Dump link:** one dump via the PC front port lost ~47 % of pages (COBS/CRC errors); the same image dumped clean through the hub after replugging both ends.
+- **Baro noise (crit 9, s1):** 128 s static, 22.4 °C, 97231 Pa (1 Pa ≈ 8.9 cm), config `60 BD 03 00`. Per-sample noise (diff std / √2) 0.19 Pa = 1.7 cm; 1 s mean 0.07 Pa = 0.6 cm. Raw std 1.8 Pa is room drift (−0.047 Pa/s).
+
 ## Carry forward
 
 - **PCB:** W25Q128JV output drive is 25 % (SR3 DRV1:DRV0 = 11, IQ factory default, DS). Fine at 6.75 MHz on the breadboard. If SPI3 runs faster on the PCB, check MISO edges on a scope; raise drive with a volatile SR3 write at boot only if needed.
@@ -226,4 +234,6 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **SD dump on the PCB:** 1-bit SDMMC1 is its own peripheral, so an SD writer task replaces the stream task as the `DUMP` consumer; the logger doesn't change and the file is the same page image. SDMMC1 CK = PC12 and CMD = PD2 are the breadboard NOR's SPI3 MOSI and CS: the PCB NOR must use other pins. Check the pins against the datasheet AF table.
 - **`stream.py` across a board reset:** `fw` deltas go negative (last − first), and the `seq` drop reads as one ~4e9 SEQ GAP plus a T GAP. Fix on its own branch: `seq` backwards ⇒ new segment + `FW REBOOT` event; `int1_edges` backwards ⇒ carry counter deltas, zero baseline; reboots count as a fault.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.
-- **Dump tool, step 7:** `t_us` wrap is only unit-tested (no image had uptime > 71.6 min); crit 6 needs a real power-cut image.
+- **Dump tool, step 7:** `t_us` wrap is only unit-tested (no image had uptime > 71.6 min).
+- **Unexplained torn pages (`cut.bin`):** the firmware doesn't detect a short page program (`flash_errors` stays 0); only the dump does. Consider a read-back verify after each program (~0.3 ms SPI per page) and repeat the power-cut test on the PCB with a battery disconnect.
+- **Baro velocity noise (M5):** differencing at 50 Hz gives √2 × 1.7 cm × 50 Hz ≈ 1.2 m/s. Apogee detection needs a filter; set the noise target with it.

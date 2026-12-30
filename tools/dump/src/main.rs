@@ -2,6 +2,7 @@
 //!
 //! Image: raw 256 B pages, page 0 = header, then data pages in order, no framing.
 
+mod session;
 mod walk;
 
 use std::path::PathBuf;
@@ -44,6 +45,18 @@ fn run(image: PathBuf) -> Result<(), String> {
     );
     let w = walk::walk(&img)?;
     print_walk(&w);
+    for (i, s) in session::split(&w.items).sessions.iter().enumerate() {
+        println!(
+            "s{} imu: {} gaps {} t_bad {} baro {} gaps {} t_bad {}",
+            i + 1,
+            s.imu.count,
+            s.imu.gaps.len(),
+            s.imu.t_bad,
+            s.baro.count,
+            s.baro.gaps.len(),
+            s.baro.t_bad
+        );
+    }
     Ok(())
 }
 

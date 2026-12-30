@@ -2,6 +2,7 @@
 //!
 //! Image: raw 256 B pages, page 0 = header, then data pages in order, no framing.
 
+mod csv;
 mod session;
 mod walk;
 
@@ -12,14 +13,29 @@ use common::log::{Header, PAGE_LEN, Record};
 
 use walk::{Item, Walk};
 
-const USAGE: &str = "usage: coa-dump <image>";
+const USAGE: &str = "usage: coa-dump <image> [-o <dir>]";
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<PathBuf, String> {
-    let image = args.next().ok_or(USAGE)?;
-    if let Some(extra) = args.next() {
-        return Err(format!("unexpected argument: {extra}\n{USAGE}"));
+#[derive(Debug, PartialEq)]
+struct Args {
+    image: PathBuf,
+    /// CSV output directory; check only if `None`.
+    out: Option<PathBuf>,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut image = None;
+    let mut out = None;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-o" => out = Some(args.next().ok_or(USAGE)?.into()),
+            _ if image.is_none() => image = Some(a.into()),
+            _ => return Err(format!("unexpected argument: {a}\n{USAGE}")),
+        }
     }
-    Ok(image.into())
+    Ok(Args {
+        image: image.ok_or(USAGE)?,
+        out,
+    })
 }
 
 /// Git hash, zero-padded to 8 bytes by the firmware.
@@ -32,7 +48,8 @@ fn fw_version(h: &Header) -> String {
     String::from_utf8_lossy(&h.fw_version[..n]).into_owned()
 }
 
-fn run(image: PathBuf) -> Result<(), String> {
+fn run(args: Args) -> Result<(), String> {
+    let image = args.image;
     let img = std::fs::read(&image).map_err(|e| format!("{}: {e}", image.display()))?;
     let page0 = img.get(..PAGE_LEN).ok_or("image shorter than one page")?;
     let header = Header::decode(page0).map_err(|e| format!("header: {e:?}"))?;
@@ -45,7 +62,8 @@ fn run(image: PathBuf) -> Result<(), String> {
     );
     let w = walk::walk(&img)?;
     print_walk(&w);
-    for (i, s) in session::split(&w.items).sessions.iter().enumerate() {
+    let report = session::split(&w.items);
+    for (i, s) in report.sessions.iter().enumerate() {
         println!(
             "s{} {} stopped {} imu: {} gaps {} t_bad {} baro {} gaps {} t_bad {} torn {} holes {}",
             i + 1,
@@ -60,6 +78,17 @@ fn run(image: PathBuf) -> Result<(), String> {
             s.torn.len(),
             s.holes.len()
         );
+    }
+    if let Some(dir) = &args.out {
+        csv::write_csv(
+            dir,
+            &fw_version(&header),
+            &header,
+            w.pages,
+            &report,
+            &w.items,
+        )?;
+        println!("csv -> {}", dir.display());
     }
     Ok(())
 }
@@ -96,15 +125,32 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn args(a: &[&str]) -> Result<PathBuf, String> {
+    fn args(a: &[&str]) -> Result<Args, String> {
         parse_args(a.iter().map(|s| s.to_string()))
     }
 
     #[test]
     fn one_image_arg() {
-        assert_eq!(args(&["log.bin"]).unwrap(), PathBuf::from("log.bin"));
+        let a = args(&["log.bin"]).unwrap();
+        assert_eq!((a.image, a.out), (PathBuf::from("log.bin"), None));
         assert!(args(&[]).is_err());
         assert!(args(&["a.bin", "b.bin"]).is_err());
+    }
+
+    #[test]
+    fn out_dir_either_side() {
+        let want = Args {
+            image: "log.bin".into(),
+            out: Some("out".into()),
+        };
+        assert_eq!(args(&["log.bin", "-o", "out"]).unwrap(), want);
+        assert_eq!(args(&["-o", "out", "log.bin"]).unwrap(), want);
+    }
+
+    #[test]
+    fn out_needs_dir_and_image() {
+        assert!(args(&["log.bin", "-o"]).is_err());
+        assert!(args(&["-o", "out"]).is_err());
     }
 
     #[test]

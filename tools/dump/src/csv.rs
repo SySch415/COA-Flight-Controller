@@ -61,7 +61,7 @@ fn raw_t(rec: &Record) -> u32 {
     }
 }
 
-fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter()
         .map(|x| format!("{x:02X}"))
         .collect::<Vec<_>>()

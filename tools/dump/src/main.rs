@@ -1,17 +1,17 @@
-//! Converts a NOR log page image (from `stream.py --dump` or the SD card) to CSV.
+//! Checks a NOR log page image (from `stream.py --dump` or the SD card) and converts it to CSV.
 //!
 //! Image: raw 256 B pages, page 0 = header, then data pages in order, no framing.
+//! Exit: 0 pass, 1 log check failed, 2 tool error.
 
 mod csv;
 mod session;
+mod summary;
 mod walk;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use common::log::{Header, PAGE_LEN, Record};
-
-use walk::{Item, Walk};
+use common::log::{Header, PAGE_LEN};
 
 const USAGE: &str = "usage: coa-dump <image> [-o <dir>]";
 
@@ -48,37 +48,26 @@ fn fw_version(h: &Header) -> String {
     String::from_utf8_lossy(&h.fw_version[..n]).into_owned()
 }
 
-fn run(args: Args) -> Result<(), String> {
+/// Ok(true) = log passes, Ok(false) = log fails, Err = tool error.
+fn run(args: Args) -> Result<bool, String> {
     let image = args.image;
     let img = std::fs::read(&image).map_err(|e| format!("{}: {e}", image.display()))?;
     let page0 = img.get(..PAGE_LEN).ok_or("image shorter than one page")?;
     let header = Header::decode(page0).map_err(|e| format!("header: {e:?}"))?;
-    println!(
-        "fw {}  imu {:02X?} freq_fine {}  baro {:02X?}",
-        fw_version(&header),
-        header.imu_config,
-        header.imu_freq_fine,
-        header.baro_config
-    );
     let w = walk::walk(&img)?;
-    print_walk(&w);
     let report = session::split(&w.items);
-    for (i, s) in report.sessions.iter().enumerate() {
-        println!(
-            "s{} {} stopped {} imu: {} gaps {} t_bad {} baro {} gaps {} t_bad {} torn {} holes {}",
-            i + 1,
-            if s.ok() { "ok" } else { "FAIL" },
-            s.stopped,
-            s.imu.count,
-            s.imu.gaps.len(),
-            s.imu.t_bad,
-            s.baro.count,
-            s.baro.gaps.len(),
-            s.baro.t_bad,
-            s.torn.len(),
-            s.holes.len()
-        );
-    }
+    println!(
+        "fw {}  imu {}  freq_fine {}  baro {}",
+        fw_version(&header),
+        csv::hex(&header.imu_config),
+        header.imu_freq_fine,
+        csv::hex(&header.baro_config)
+    );
+    println!(
+        "pages {}  blank tail {}  orphans {}",
+        w.pages, w.blank_tail, report.orphans
+    );
+    summary::print_sessions(&report);
     if let Some(dir) = &args.out {
         csv::write_csv(
             dir,
@@ -88,35 +77,18 @@ fn run(args: Args) -> Result<(), String> {
             &report,
             &w.items,
         )?;
-        println!("csv -> {}", dir.display());
+        println!("\ncsv -> {}", dir.display());
     }
-    Ok(())
-}
-
-fn print_walk(w: &Walk) {
-    let (mut imu, mut baro, mut event, mut status) = (0, 0, 0, 0);
-    for item in &w.items {
-        match item {
-            Item::Rec(Record::Imu { .. }) => imu += 1,
-            Item::Rec(Record::Baro { .. }) => baro += 1,
-            Item::Rec(Record::Event { .. }) => event += 1,
-            Item::Rec(Record::Status(_)) => status += 1,
-            Item::Torn { page, cause } => println!("torn page {page}: {cause:?}"),
-            Item::Hole { page } => println!("hole page {page}"),
-        }
-    }
-    println!(
-        "pages {} (blank tail {})  imu {imu}  baro {baro}  event {event}  status {status}",
-        w.pages, w.blank_tail
-    );
+    Ok(summary::verdict(&report))
 }
 
 fn main() -> ExitCode {
     match parse_args(std::env::args().skip(1)).and_then(run) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
         Err(e) => {
             eprintln!("{e}");
-            ExitCode::FAILURE
+            ExitCode::from(2)
         }
     }
 }

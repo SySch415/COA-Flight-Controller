@@ -106,4 +106,4 @@ The channels between tasks must be sized so that a worst-case page-program stall
 - [x] 10-minute log + gap/CRC report
 - [x] Power-cut and flash-full test results
 - [x] Updated M1 timing captures under full load
-- [ ] Notes file: measured numbers, what broke, format decisions
+- [x] Notes file: measured numbers, what broke, format decisions

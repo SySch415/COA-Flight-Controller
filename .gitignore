@@ -4,6 +4,8 @@ target/
 # Python tooling (tools/)
 tools/.venv/
 __pycache__/
+csv_dumps/
 
 # Run logs and large captures; commit summaries in docs/, not raw dumps
 *.log
+*.bin

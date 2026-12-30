@@ -50,9 +50,9 @@ jobs:
         with:
           workspaces: .
       - name: clippy
-        run: cargo clippy -p common --all-targets -- -D warnings
+        run: cargo clippy -p common -p coa-dump --all-targets -- -D warnings
       - name: test
-        run: cargo test -p common
+        run: cargo test -p common -p coa-dump
 
   tools:
     name: tools (pytest)

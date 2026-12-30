@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use common::ImuSample;
+use common::{ImuSample, WakeStats};
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::gpio::Output;
 use embassy_stm32::mode::Async;
@@ -12,7 +12,7 @@ use lsm::prelude::*;
 use lsm6dsv320x_rs::asynchronous as lsm;
 
 use crate::board::ImuSpi;
-use crate::stream;
+use crate::{logger, stream};
 
 /// Max time for one read (normally ~30 µs).
 const READ_TIMEOUT: Duration = Duration::from_millis(5);
@@ -27,6 +27,12 @@ const INT1_TIMEOUT: Duration = Duration::from_millis(5);
 pub static INT1_EDGES: AtomicU32 = AtomicU32::new(0);
 /// INT1 waits that timed out (IMU stopped or unwired).
 pub static INT1_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+
+pub static WAKE: WakeStats = WakeStats::new();
+
+/// Phase reference for `timer-load`.
+#[cfg(feature = "timer-load")]
+pub static LAST_WAKE_US: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, defmt::Format)]
 pub enum ImuError {
@@ -147,6 +153,25 @@ pub async fn configure(spi: &mut ImuSpi) -> Result<i8, ImuError> {
     result
 }
 
+/// SPI read command for CTRL1 (0x10): bit 7 set = read.
+const CTRL_BURST_CMD: u8 = 0x80 | 0x10;
+/// Command byte + CTRL1..CTRL8 (0x10..0x17).
+const CTRL_BURST_LEN: usize = 9;
+
+/// CTRL1 (accel ODR/mode), CTRL2 (gyro ODR/mode), CTRL6 (gyro FS/LPF1),
+/// CTRL8 (accel FS/LPF2): the log header's `imu_config`. One burst; needs
+/// auto-increment (set by `configure`). Expected after M1 config: 09 09 0C 03.
+pub async fn config_regs(spi: &mut ImuSpi) -> Result<[u8; 4], ImuError> {
+    let mut buf = [0u8; CTRL_BURST_LEN];
+    buf[0] = CTRL_BURST_CMD;
+    with_timeout(READ_TIMEOUT, spi.transfer_in_place(&mut buf))
+        .await
+        .map_err(|_| ImuError::Timeout)?
+        .map_err(|_| ImuError::Bus)?;
+    // buf[n] = register 0x10 + n - 1
+    Ok([buf[1], buf[2], buf[6], buf[8]])
+}
+
 /// SPI read command for OUT_TEMP_L (0x20): bit 7 set = read.
 const BURST_CMD: u8 = 0x80 | 0x20;
 /// Command byte + 14 data bytes (temp, gyro XYZ, accel XYZ).
@@ -177,11 +202,6 @@ async fn read_burst(spi: &mut ImuSpi) -> Result<(i16, [i16; 3], [i16; 3]), ImuEr
     ))
 }
 
-/// Gaps between samples longer than 1.5 periods (missed INT1 edges).
-pub static GAPS: AtomicU32 = AtomicU32::new(0);
-/// Longest time between two wakes since main last cleared it, µs.
-pub static DT_US_MAX: AtomicU32 = AtomicU32::new(0);
-
 /// High-priority IMU loop: one burst read per INT1 data-ready pulse.
 /// `period_us`: expected sample period, from `common::period_us(freq_fine)`.
 #[embassy_executor::task]
@@ -193,8 +213,7 @@ pub async fn imu_task(
     period_us: u32,
 ) {
     let mut seq: u32 = 0;
-    // None until the first sample: no previous wake to compare against.
-    let mut prev_wake: Option<Instant> = None;
+    let mut prev_wake: Option<u64> = None;
 
     loop {
         if with_timeout(INT1_TIMEOUT, int1.wait_for_rising_edge())
@@ -210,24 +229,16 @@ pub async fn imu_task(
         let result = read_burst(&mut spi).await;
         let read_us = t_wake.elapsed().as_micros() as u32;
         t_start.set_low();
-        // Toggle, not pulse: every edge on this pin is one read end.
         t_end.toggle();
 
         INT1_EDGES.fetch_add(1, Ordering::Relaxed);
         READ_US_MAX.fetch_max(read_us, Ordering::Relaxed);
 
-        // Gap check on wake times. Catches edges the task never saw,
-        // which seq cannot. After an INT1 timeout this counts one gap.
-        if let Some(prev) = prev_wake {
-            let dt_us = (t_wake - prev).as_micros() as u32;
-            DT_US_MAX.fetch_max(dt_us, Ordering::Relaxed);
-            if common::is_gap(dt_us, period_us) {
-                GAPS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        prev_wake = Some(t_wake);
+        WAKE.record(&mut prev_wake, t_wake.as_micros(), period_us);
+        #[cfg(feature = "timer-load")]
+        LAST_WAKE_US.store(t_wake.as_micros() as u32, Ordering::Relaxed);
 
-        // seq counts edges, so a failed read leaves a gap.
+        // failed read leaves a gap
         seq = seq.wrapping_add(1);
 
         match result {
@@ -239,10 +250,11 @@ pub async fn imu_task(
                     gyro,
                     accel,
                 };
-                // Full channel: drop and count, never wait on the low-priority side.
+                // Full channel
                 if stream::SAMPLES.try_send(sample).is_err() {
                     stream::DROPS.fetch_add(1, Ordering::Relaxed);
                 }
+                logger::IMU.try_push(sample);
             }
             Err(_) => {
                 READ_ERRORS.fetch_add(1, Ordering::Relaxed);

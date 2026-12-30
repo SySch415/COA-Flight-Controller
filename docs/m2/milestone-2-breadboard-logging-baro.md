@@ -103,7 +103,7 @@ The channels between tasks must be sized so that a worst-case page-program stall
 - [x] BMP581 Rust driver with host unit tests
 - [x] Logger + erase/start/stop/dump commands in firmware
 - [x] Rust dump tool in `tools/`
-- [ ] 10-minute log + gap/CRC report
-- [ ] Power-cut and flash-full test results
-- [ ] Updated M1 timing captures under full load
+- [x] 10-minute log + gap/CRC report
+- [x] Power-cut and flash-full test results
+- [x] Updated M1 timing captures under full load
 - [ ] Notes file: measured numbers, what broke, format decisions

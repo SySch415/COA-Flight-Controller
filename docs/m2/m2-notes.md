@@ -21,7 +21,7 @@ In progress.
 | 5c2  | Commands: stop / dump                                                                                                                | Done                       |
 | 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) | Done                       |
 | 6    | Rust dump tool in `tools/`                                                                                                           | Done                       |
-| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                   |                            |
+| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                   | Done                       |
 
 ## Bring-up
 
@@ -215,6 +215,13 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **Disturbance test (`cutAB.bin` s2):** USB cable wiggle at 30–40 s, breadboard tap at 60–70 s, then `stop`. PASS, 0 torn. The `cut.bin` tears did not reproduce.
 - **Dump link:** one dump via the PC front port lost ~47 % of pages (COBS/CRC errors); the same image dumped clean through the hub after replugging both ends.
 - **Baro noise (crit 9, s1):** 128 s static, 22.4 °C, 97231 Pa (1 Pa ≈ 8.9 cm), config `60 BD 03 00`. Per-sample noise (diff std / √2) 0.19 Pa = 1.7 cm; 1 s mean 0.07 Pa = 0.6 cm. Raw std 1.8 Pa is room drift (−0.047 Pa/s).
+- **Full flash, first try (`full.bin`):** FAIL. Started at uptime ~65 min. Torn page 1 (first program after `start`, bytes 0–55 kept, same fingerprint as `cut.bin`), 8 IMU lost. One IMU stall at 680 s: dt 3979 + 253 µs = 4 periods for 2 seq steps, so 2 samples lost to merged DRDY edges (fw `gaps +1`, seq can't see it). Analyzer capture began 6 s after `start`, so page 1 was not on it.
+- **NOR decoupling:** the breakout has no SMD caps. Added 100 nF ceramic + 10 µF electrolytic across its 3V3/GND. Likely cause of the torn pages (a prefix kept at a random byte fits the NOR dropping out mid-program; a CS glitch mid-byte would cancel the program → holes, none seen). Not proven: at ~1 tear per 100k pages a clean 65k-page run is ~50 % likely either way.
+- **Full flash, rerun (`full2.bin`, crit 1–5, 7, 8):** PASS. 691.7 s, 653796 IMU / 34678 baro, 0 gaps, 0 torn, IMU dt 1054–1062 µs over the whole log. Status: `full, page 65536`, hwm 1/64 and 1/8, all fw counters +0. Stream had 1 COBS error (8 samples, link only; fw `log_*` counters +0).
+- **Analyzer (`full2`, 70.8 s from before `start`, crit 1 and 5):** 945.245 Hz, wake 2.12–6.21 µs, jitter 6.46 µs p-p, INT1 → read end max 36.79 µs; 7 slow wakes, 6 in the known 160–170 µs baro-deadline cluster. SPI3: 6389 page programs, all 260 B, addresses +0x100 from page 1, 0 erase opcodes. `full.bin` capture (62.6 s) the same: 5930 programs, 0 erases.
+- **`t_us` wrap (`full.bin`, `full2.bin`):** crossed 2³² inside the session (`full.bin` at seq 4059887), `t_bad` 0, CSV unwrapped.
+- **Plots (crit 11):** `python3 tools/plot_log.py csv_dir [-s N] [--out png]`: gyro, accel, baro height + Pa, IMU and baro Δt histograms. `full2` s1: [full2_s1.png](full2_s1.png). Baro height −1.7 m over the run = room pressure +17 Pa.
+- **IMU bit slip (found in the plot):** 3 single-sample spikes in `full2` (111.0, 412.6, 503.1 s, e.g. az 1.86 g, gz −18 dps). The bytes from mid-burst on match the neighbour sample shifted left 1 bit: the IMU saw an extra SCK edge. ~1 per 220k samples. `read_errors` 0 and log CRCs pass: built from data that was already wrong.
 
 ## Carry forward
 
@@ -234,6 +241,10 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **SD dump on the PCB:** 1-bit SDMMC1 is its own peripheral, so an SD writer task replaces the stream task as the `DUMP` consumer; the logger doesn't change and the file is the same page image. SDMMC1 CK = PC12 and CMD = PD2 are the breadboard NOR's SPI3 MOSI and CS: the PCB NOR must use other pins. Check the pins against the datasheet AF table.
 - **`stream.py` across a board reset:** `fw` deltas go negative (last − first), and the `seq` drop reads as one ~4e9 SEQ GAP plus a T GAP. Fix on its own branch: `seq` backwards ⇒ new segment + `FW REBOOT` event; `int1_edges` backwards ⇒ carry counter deltas, zero baseline; reboots count as a fault.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.
-- **Dump tool, step 7:** `t_us` wrap is only unit-tested (no image had uptime > 71.6 min).
-- **Unexplained torn pages (`cut.bin`):** the firmware doesn't detect a short page program (`flash_errors` stays 0); only the dump does. Consider a read-back verify after each program (~0.3 ms SPI per page) and repeat the power-cut test on the PCB with a battery disconnect.
+- **Torn pages (`cut.bin`, `full.bin`):** the firmware doesn't detect a short page program (`flash_errors` stays 0); only the dump does. Before the PCB order: whole-chip program + verify stress test in `nor_test.rs`, several passes with and without the caps, to measure the rate. Then a read-back verify after each program (~0.3 ms SPI per page), PCB NOR decoupling at the pin, and a power-cut test with a battery disconnect.
+- **IMU bit slip:** a 1-bit SPI shift mid-burst passes every check. PCB: series resistors on SCK, short traces. Firmware: plausibility check per read (known register in the burst or a jump limit). Estimator: outlier rejection.
+- **IMU stall (`full.bin`, 680 s):** ~3 ms with the IMU task blocked, once in ~1.4 M samples, cause unknown. Did not repeat in `full2`. Watch fw `gaps` in every run.
+- **`page_program` has no timeout:** its SPI transaction (`common/src/w25q.rs`) waits unbounded; only `wait_ready` is bounded.
+- **No `FLASH_FULL` event:** the logger stops at the last page without writing `EVENT_FLASH_FULL` (no room), so a full image looks like a power cut at the last page. Flight log: reserve room for the event.
+- **Baro reference (M5):** room pressure moved 17 Pa (~1.7 m) in 11.5 min. Keep updating the reference in Pad; freeze it at arm/launch.
 - **Baro velocity noise (M5):** differencing at 50 Hz gives √2 × 1.7 cm × 50 Hz ≈ 1.2 m/s. Apogee detection needs a filter; set the noise target with it.

@@ -1,6 +1,39 @@
 # M2 notes – Breadboard NOR logging + barometer
 
-In progress.
+Closed 2026-12-30. Details below; step 7 under [Test runs](#test-runs-step-7-2026-12-30).
+
+## Final numbers
+
+NUCLEO-F722ZE @ 216 MHz, LSM6DSV320X on SPI1, W25Q128JV on SPI3, BMP581 on SPI4, all at 6.75 MHz. Logging run: `full2.bin`, 691.7 s, flash full.
+
+| #   | Criterion        | Result                                                                                                        | Limit                    |
+| --- | ---------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| 1   | M1 regression    | 945.245 Hz (+0.023 %), jitter 6.46 µs p-p, INT1 → read end max 36.79 µs, 70.8 s capture. See Open: bit slip | M1 limits                |
+| 2   | Complete log     | 653796 IMU / 34678 baro, 0 seq gaps, IMU dt 1054–1062 µs                                                      | 0 gaps, ≥ 10 min         |
+| 3   | Integrity        | 0 CRC failures, 0 torn, 0 holes                                                                               | 100 %                    |
+| 4   | Queue headroom   | hwm 1/64 IMU, 1/8 baro, 0 drops                                                                               | ≤ 50 %                   |
+| 5   | No erase         | 0 erase opcodes in 6389 decoded page programs (addresses contiguous)                                        | 0                        |
+| 6   | Power-cut        | `cutAB` s1: 0 gaps, 0 torn; loss ≤ the RAM page by design                                                     | ≤ 1 page                 |
+| 7   | Flash full       | `full, page 65536`, blank tail 0, no wraparound                                                               | stops cleanly            |
+| 8   | Baro rate        | 50.1 Hz, Δt 19924–19967 µs, 0 gaps                                                                            | 20–100 Hz                |
+| 9   | Baro noise       | 0.19 Pa = 1.7 cm per sample; 0.6 cm at 1 s                                                                    | informative              |
+| 10  | Driver tests     | BMP581 host tests pass                                                                                        | pass                     |
+| 11  | Dump tooling     | `coa-dump` → CSV → `plot_log.py` ([full2_s1.png](full2_s1.png))                                               | —                        |
+
+## What broke
+
+| Problem                                    | Cause                                                       | Fix / status                                             |
+| ------------------------------------------ | ----------------------------------------------------------- | -------------------------------------------------------- |
+| Torn pages (prefix kept, rest 0xFF)        | Likely NOR supply: breakout has no decoupling               | 100 nF + 10 µF added; clean rerun, rate test still open  |
+| Dump lost ~47 % of pages                   | USB link on the PC front port                               | Dump through the hub                                     |
+| IMU single-sample spikes (1-bit shift)     | M1 bug: rare late reads cross the DRDY falling edge         | Open                                                     |
+| Stalls / slow wakes from timer alarms      | embassy-time alarm ISR + `schedule_wake` critical sections   | One deadline per loop, phase-locked logger (4b, 5a)      |
+
+## Open
+
+- IMU bit slip, ~1 per 220k samples, and one ~3 ms IMU stall (`full.bin`): cause of the late reads unknown.
+- Torn-page rate with and without the caps (stress test) before the PCB order.
+- Details and the rest: [Carry forward](#carry-forward).
 
 ## Plan
 
@@ -21,7 +54,7 @@ In progress.
 | 5c2  | Commands: stop / dump                                                                                                                | Done                       |
 | 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) | Done                       |
 | 6    | Rust dump tool in `tools/`                                                                                                           | Done                       |
-| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                   |                            |
+| 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                   | Done                       |
 
 ## Bring-up
 
@@ -208,6 +241,21 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **CSV:** `header.csv`, `sN_{imu,baro,status,events}.csv`. Raw values, `t_us` unwrapped to u64. Written even on FAIL.
 - **Results:** `run.bin` PASS (1 session, stopped). `old.bin` PASS (2 sessions, no STOP). Edited copies of `run.bin`: flipped bit → torn + 9 IMU missing, FAIL; erased page → hole, FAIL; cut mid-log, with or without a torn last page → PASS; truncated file or bad header → exit 2.
 
+## Test runs (step 7, 2026-12-30)
+
+- **Power cut, first try (`cut.bin`):** FAIL. 3 torn pages in the last 3 s before the USB unplug (pages 11726, 11754, 11891), each a page program cut short: first N bytes correct, rest still 0xFF. 2 IMU gaps and 1 baro gap from the records lost on them. Re-dump byte-identical, so the fault is in the flash, not the read path. Cause not found (cable/board touched before the cut).
+- **Power cut, clean (`cutAB.bin` s1, crit 6):** PASS. Cable pulled at the PC end, hands off. 121006 IMU / 6420 baro, 0 gaps, 0 torn. Loss not measurable from the UART recording: it ends ~93 ms before the log (data pins break before VBUS, ST-LINK buffering), so the bound is by design: the unwritten RAM page, ≤ 10 IMU records.
+- **Disturbance test (`cutAB.bin` s2):** USB cable wiggle at 30–40 s, breadboard tap at 60–70 s, then `stop`. PASS, 0 torn. The `cut.bin` tears did not reproduce.
+- **Dump link:** one dump via the PC front port lost ~47 % of pages (COBS/CRC errors); the same image dumped clean through the hub after replugging both ends.
+- **Baro noise (crit 9, s1):** 128 s static, 22.4 °C, 97231 Pa (1 Pa ≈ 8.9 cm), config `60 BD 03 00`. Per-sample noise (diff std / √2) 0.19 Pa = 1.7 cm; 1 s mean 0.07 Pa = 0.6 cm. Raw std 1.8 Pa is room drift (−0.047 Pa/s).
+- **Full flash, first try (`full.bin`):** FAIL. Started at uptime ~65 min. Torn page 1 (first program after `start`, bytes 0–55 kept, same fingerprint as `cut.bin`), 8 IMU lost. One IMU stall at 680 s: dt 3979 + 253 µs = 4 periods for 2 seq steps, so 2 samples lost to merged DRDY edges (fw `gaps +1`, seq can't see it). Analyzer capture began 6 s after `start`, so page 1 was not on it.
+- **NOR decoupling:** the breakout has no SMD caps. Added 100 nF ceramic + 10 µF electrolytic across its 3V3/GND. Likely cause of the torn pages (a prefix kept at a random byte fits the NOR dropping out mid-program; a CS glitch mid-byte would cancel the program → holes, none seen). Not proven: at ~1 tear per 100k pages a clean 65k-page run is ~50 % likely either way.
+- **Full flash, rerun (`full2.bin`, crit 1–5, 7, 8):** PASS. 691.7 s, 653796 IMU / 34678 baro, 0 gaps, 0 torn, IMU dt 1054–1062 µs over the whole log. Status: `full, page 65536`, hwm 1/64 and 1/8, all fw counters +0. Stream had 1 COBS error (8 samples, link only; fw `log_*` counters +0).
+- **Analyzer (`full2`, 70.8 s from before `start`, crit 1 and 5):** 945.245 Hz, wake 2.12–6.21 µs, jitter 6.46 µs p-p, INT1 → read end max 36.79 µs; 7 slow wakes, 6 in the known 160–170 µs baro-deadline cluster. SPI3: 6389 page programs, all 260 B, addresses +0x100 from page 1, 0 erase opcodes. `full.bin` capture (62.6 s) the same: 5930 programs, 0 erases.
+- **`t_us` wrap (`full.bin`, `full2.bin`):** crossed 2³² inside the session (`full.bin` at seq 4059887), `t_bad` 0, CSV unwrapped.
+- **Plots (crit 11):** `python3 tools/plot_log.py csv_dir [-s N] [--out png]`: gyro, accel, baro height + Pa, IMU and baro Δt histograms. `full2` s1: [full2_s1.png](full2_s1.png). Baro height −1.7 m over the run = room pressure +17 Pa.
+- **IMU bit slip (found in the plot):** 3 single-sample spikes in `full2` (111.0, 412.6, 503.1 s, e.g. az 1.86 g, gz −18 dps). The bytes from mid-burst on match the neighbour sample shifted left 1 bit: the M1 bug (DRDY pulse falls during the read, see m1-notes). Normal reads end ≤ 36.8 µs after INT1, inside the 65 µs pulse, so these reads started ~30–45 µs late; the 60–70 s captures never caught one (max wake 6.2 µs). ~1 per 220k samples. `read_errors` 0 and log CRCs pass: built from data that was already wrong.
+
 ## Carry forward
 
 - **PCB:** W25Q128JV output drive is 25 % (SR3 DRV1:DRV0 = 11, IQ factory default, DS). Fine at 6.75 MHz on the breadboard. If SPI3 runs faster on the PCB, check MISO edges on a scope; raise drive with a volatile SR3 write at boot only if needed.
@@ -226,4 +274,10 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **SD dump on the PCB:** 1-bit SDMMC1 is its own peripheral, so an SD writer task replaces the stream task as the `DUMP` consumer; the logger doesn't change and the file is the same page image. SDMMC1 CK = PC12 and CMD = PD2 are the breadboard NOR's SPI3 MOSI and CS: the PCB NOR must use other pins. Check the pins against the datasheet AF table.
 - **`stream.py` across a board reset:** `fw` deltas go negative (last − first), and the `seq` drop reads as one ~4e9 SEQ GAP plus a T GAP. Fix on its own branch: `seq` backwards ⇒ new segment + `FW REBOOT` event; `int1_edges` backwards ⇒ carry counter deltas, zero baseline; reboots count as a fault.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.
-- **Dump tool, step 7:** `t_us` wrap is only unit-tested (no image had uptime > 71.6 min); crit 6 needs a real power-cut image.
+- **Torn pages (`cut.bin`, `full.bin`):** the firmware doesn't detect a short page program (`flash_errors` stays 0); only the dump does. Before the PCB order: whole-chip program + verify stress test in `nor_test.rs`, several passes with and without the caps, to measure the rate. Then a read-back verify after each program (~0.3 ms SPI per page), PCB NOR decoupling at the pin, and a power-cut test with a battery disconnect.
+- **IMU bit slip (M1 bug, rare late reads):** a read that crosses the DRDY falling edge comes back shifted 1 bit and passes every check. Find the late wakes: long capture (or analyzer trigger on INT1 → PF13 > 30 µs) to see what delays them. Remove the dependency: DRDY latched mode (INT1 stays high until read, check the LSM6DSV320X DS) or input-capture timing. Firmware: plausibility check per read (jump limit, or skip a read that starts > ~30 µs after INT1). Estimator: outlier rejection.
+- **IMU stall (`full.bin`, 680 s):** ~3 ms with the IMU task blocked, once in ~1.4 M samples, cause unknown. Did not repeat in `full2`. Watch fw `gaps` in every run.
+- **`page_program` has no timeout:** its SPI transaction (`common/src/w25q.rs`) waits unbounded; only `wait_ready` is bounded.
+- **No `FLASH_FULL` event:** the logger stops at the last page without writing `EVENT_FLASH_FULL` (no room), so a full image looks like a power cut at the last page. Flight log: reserve room for the event.
+- **Baro reference (M5):** room pressure moved 17 Pa (~1.7 m) in 11.5 min. Keep updating the reference in Pad; freeze it at arm/launch.
+- **Baro velocity noise (M5):** differencing at 50 Hz gives √2 × 1.7 cm × 50 Hz ≈ 1.2 m/s. Apogee detection needs a filter; set the noise target with it.

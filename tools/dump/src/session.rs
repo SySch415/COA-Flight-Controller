@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use common::log::{EVENT_START, Record};
+use common::log::{EVENT_START, EVENT_STOP, Record};
 
 use crate::walk::{Cause, Item};
 
@@ -13,6 +13,8 @@ pub struct Report {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
     pub items: Range<usize>,
+    pub start_seq: u32,
+    pub stop_seq_bad: bool,
     pub reset_flags: u32,
     pub stopped: bool,
     pub imu: Stream,
@@ -20,12 +22,15 @@ pub struct Session {
     pub torn: Vec<(u32, Cause)>,
     pub torn_ok: bool,
     pub holes: Vec<u32>,
+    rec_after_torn: bool,
 }
 
 impl Session {
-    fn new(start: usize, reset_flag: u32) -> Self {
+    fn new(start: usize, reset_flag: u32, start_seq: u32) -> Self {
         Self {
             items: start..start,
+            start_seq,
+            stop_seq_bad: false,
             reset_flags: reset_flag,
             stopped: false,
             imu: Stream::default(),
@@ -33,7 +38,24 @@ impl Session {
             torn: Vec::new(),
             torn_ok: false,
             holes: Vec::new(),
+            rec_after_torn: false,
         }
+    }
+    fn close(mut self, end: usize, stopped: bool) -> Self {
+        self.stopped = stopped;
+        self.items.end = end;
+        self.torn_ok = !stopped && self.torn.len() == 1 && !self.rec_after_torn;
+        self
+    }
+
+    /// Crit 2/3/6: continuity, no holes, torn only as the last page of an unstopped session.
+    pub fn ok(&self) -> bool {
+        let stream_ok = |s: &Stream| s.gaps.is_empty() && s.t_bad == 0;
+        stream_ok(&self.imu)
+            && stream_ok(&self.baro)
+            && self.holes.is_empty()
+            && (self.torn.is_empty() || self.torn_ok)
+            && !self.stop_seq_bad
     }
 }
 
@@ -89,20 +111,41 @@ pub fn split(items: &[Item]) -> Report {
     let mut current: Option<Session> = None;
 
     for (i, item) in items.iter().enumerate() {
+        if let Some(session) = current.as_mut()
+            && let Item::Rec(rec) = item
+            && !matches!(
+                rec,
+                Record::Event {
+                    code: EVENT_START,
+                    ..
+                }
+            )
+            && !session.torn.is_empty()
+        {
+            session.rec_after_torn = true;
+        }
         match item {
             Item::Rec(Record::Event {
                 code: EVENT_START,
+                seq,
                 arg,
                 ..
             }) => {
-                if let Some(mut session) = current.take() {
-                    session.items.end = i;
-                    sessions.push(session);
+                if let Some(session) = current.take() {
+                    sessions.push(session.close(i, false));
                 }
-                current = Some(Session::new(i, *arg));
+                current = Some(Session::new(i, *arg, *seq));
             }
             Item::Rec(Record::Imu { seq, t_us, .. }) => {
                 if let Some(session) = current.as_mut() {
+                    let expected = session.start_seq.wrapping_add(1);
+                    if session.imu.count == 0 && session.start_seq != 0 && *seq != expected {
+                        session.imu.gaps.push(Gap {
+                            expected,
+                            got: *seq,
+                            t_us: *t_us as u64,
+                        });
+                    }
                     session.imu.push(*seq, *t_us);
                 } else {
                     orphans += 1;
@@ -115,6 +158,33 @@ pub fn split(items: &[Item]) -> Report {
                     orphans += 1;
                 }
             }
+            Item::Rec(Record::Event {
+                code: EVENT_STOP,
+                seq,
+                ..
+            }) => {
+                if let Some(mut session) = current.take() {
+                    let last = session.imu.prev.map_or(session.start_seq, |(last, _)| last);
+                    session.stop_seq_bad = *seq != last;
+                    sessions.push(session.close(i + 1, true));
+                } else {
+                    orphans += 1;
+                }
+            }
+            Item::Torn { page, cause } => {
+                if let Some(session) = current.as_mut() {
+                    session.torn.push((*page, *cause));
+                } else {
+                    orphans += 1;
+                }
+            }
+            Item::Hole { page } => {
+                if let Some(session) = current.as_mut() {
+                    session.holes.push(*page);
+                } else {
+                    orphans += 1;
+                }
+            }
             _ => {
                 if current.is_none() {
                     orphans += 1
@@ -122,9 +192,8 @@ pub fn split(items: &[Item]) -> Report {
             }
         }
     }
-    if let Some(mut session) = current.take() {
-        session.items.end = items.len();
-        sessions.push(session);
+    if let Some(session) = current.take() {
+        sessions.push(session.close(items.len(), false));
     }
     Report { sessions, orphans }
 }
@@ -167,6 +236,20 @@ mod tests {
             arg: flags,
         })
     }
+
+    fn stop(seq: u32) -> Item {
+        Item::Rec(Record::Event {
+            seq,
+            t_us: seq * 1000,
+            code: EVENT_STOP,
+            arg: 0,
+        })
+    }
+
+    const TORN: Item = Item::Torn {
+        page: 9,
+        cause: Cause::Record(common::log::Error::Crc),
+    };
 
     fn ranges(r: &Report) -> Vec<Range<usize>> {
         r.sessions.iter().map(|s| s.items.clone()).collect()
@@ -293,5 +376,94 @@ mod tests {
         let r = split(&[imu(1), start(0, 0), imu(2)]);
         assert_eq!(r.orphans, 1);
         assert_eq!(r.sessions[0].imu.count, 1);
+    }
+
+    #[test]
+    fn stop_closes_session() {
+        let r = split(&[start(4, 0), imu(5), imu(6), stop(6)]);
+        assert_eq!(r.sessions.len(), 1);
+        let s = &r.sessions[0];
+        assert_eq!(s.items, 0..4);
+        assert!(s.stopped && s.ok());
+    }
+
+    #[test]
+    fn after_stop_is_orphan() {
+        let r = split(&[start(0, 0), imu(1), stop(1), imu(2)]);
+        assert_eq!(r.orphans, 1);
+        assert!(r.sessions[0].ok());
+    }
+
+    #[test]
+    fn start_anchor() {
+        assert!(split(&[start(5, 0), imu(6)]).sessions[0].ok());
+        let r = split(&[start(5, 0), imu(8)]);
+        assert_eq!(
+            r.sessions[0].imu.gaps,
+            [Gap {
+                expected: 6,
+                got: 8,
+                t_us: 8000
+            }]
+        );
+        assert!(!r.sessions[0].ok());
+    }
+
+    #[test]
+    fn start_seq_zero_no_anchor() {
+        assert!(split(&[start(0, 0), imu(42)]).sessions[0].ok());
+    }
+
+    #[test]
+    fn stop_anchor_bad() {
+        let s = &split(&[start(0, 0), imu(1), imu(2), stop(5)]).sessions[0];
+        assert!(s.stop_seq_bad && !s.ok());
+    }
+
+    #[test]
+    fn stop_without_imu_uses_start_seq() {
+        assert!(split(&[start(3, 0), stop(3)]).sessions[0].ok());
+    }
+
+    #[test]
+    fn torn_at_end_unstopped_ok() {
+        let r = split(&[start(0, 0), imu(1), TORN, start(0, 0), imu(1)]);
+        let s = &r.sessions[0];
+        assert!(s.torn_ok && s.ok());
+        assert_eq!(s.torn, [(9, Cause::Record(common::log::Error::Crc))]);
+    }
+
+    #[test]
+    fn torn_at_end_of_image_ok() {
+        assert!(split(&[start(0, 0), imu(1), TORN]).sessions[0].ok());
+    }
+
+    #[test]
+    fn torn_then_rec_fails() {
+        assert!(!split(&[start(0, 0), imu(1), TORN, imu(2)]).sessions[0].ok());
+    }
+
+    #[test]
+    fn torn_then_stop_fails() {
+        assert!(!split(&[start(0, 0), imu(1), TORN, stop(1)]).sessions[0].ok());
+    }
+
+    #[test]
+    fn two_torn_fails() {
+        assert!(!split(&[start(0, 0), imu(1), TORN, TORN]).sessions[0].ok());
+    }
+
+    #[test]
+    fn hole_fails() {
+        let r = split(&[start(0, 0), imu(1), Item::Hole { page: 3 }, imu(2)]);
+        assert_eq!(r.sessions[0].holes, [3]);
+        assert!(!r.sessions[0].ok());
+    }
+
+    #[test]
+    fn torn_or_hole_outside_session_is_orphan() {
+        let r = split(&[TORN, Item::Hole { page: 2 }, start(0, 0), imu(1)]);
+        assert_eq!(r.orphans, 2);
+        assert!(r.sessions[0].ok());
     }
 }

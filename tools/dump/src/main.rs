@@ -47,14 +47,18 @@ fn run(image: PathBuf) -> Result<(), String> {
     print_walk(&w);
     for (i, s) in session::split(&w.items).sessions.iter().enumerate() {
         println!(
-            "s{} imu: {} gaps {} t_bad {} baro {} gaps {} t_bad {}",
+            "s{} {} stopped {} imu: {} gaps {} t_bad {} baro {} gaps {} t_bad {} torn {} holes {}",
             i + 1,
+            if s.ok() { "ok" } else { "FAIL" },
+            s.stopped,
             s.imu.count,
             s.imu.gaps.len(),
             s.imu.t_bad,
             s.baro.count,
             s.baro.gaps.len(),
-            s.baro.t_bad
+            s.baro.t_bad,
+            s.torn.len(),
+            s.holes.len()
         );
     }
     Ok(())

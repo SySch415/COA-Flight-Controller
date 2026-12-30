@@ -20,7 +20,7 @@ In progress.
 | 5c1  | Commands on USART3 RX: erase (writes header last) / start; logging stopped after any reset                                           | Done                       |
 | 5c2  | Commands: stop / dump                                                                                                                | Done                       |
 | 5d   | Runtime counters (drops, high-water marks, seq gaps) in the UART status frame + `tools/stream.py`; hwm per status period (`swap(0)`) | Done                       |
-| 6    | Rust dump tool in `tools/`                                                                                                           |                            |
+| 6    | Rust dump tool in `tools/`                                                                                                           | Done                       |
 | 7    | Test runs: 10-min log, power cut, flash full, M1 timing under load                                                                   |                            |
 
 ## Bring-up
@@ -200,6 +200,14 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **Hardware:** stop at page 3413; dump 3413 pages at 334 pages/s (UART limit ~346), 0 missing, all fw counters +0, hwm 1. Mismatch dump of the previous build's log (20392 pages) also complete.
 - **Image check (scratch script):** `run.bin`: header CRC ok, 0 record CRC errors, 0 IMU/baro seq gaps, START on page 1, STOP on the last page, STOP seq − START seq = IMU record count (34029), 945.2 Hz / 50.1 Hz, 36 Status records 1 s apart. `old.bin`: two sessions (RESET then `start`), the second appended right after the last programmed page.
 
+## Dump tool (step 6, 2026-12-29)
+
+`cargo run -p coa-dump -- log.bin [-o dir]` (`tools/dump/`, uses `common::log`). Exit 0 pass, 1 log check failed, 2 tool error.
+
+- **Checks:** sessions split on START. Per session: IMU and baro `seq` +1 and `t_us` increasing; first IMU = START seq + 1, STOP seq = last IMU; no holes; a torn page only as the last page of a session without STOP (crit 6); baro 20–100 Hz (crit 8). Records outside a session fail.
+- **CSV:** `header.csv`, `sN_{imu,baro,status,events}.csv`. Raw values, `t_us` unwrapped to u64. Written even on FAIL.
+- **Results:** `run.bin` PASS (1 session, stopped). `old.bin` PASS (2 sessions, no STOP). Edited copies of `run.bin`: flipped bit → torn + 9 IMU missing, FAIL; erased page → hole, FAIL; cut mid-log, with or without a torn last page → PASS; truncated file or bad header → exit 2.
+
 ## Carry forward
 
 - **PCB:** W25Q128JV output drive is 25 % (SR3 DRV1:DRV0 = 11, IQ factory default, DS). Fine at 6.75 MHz on the breadboard. If SPI3 runs faster on the PCB, check MISO edges on a scope; raise drive with a volatile SR3 write at boot only if needed.
@@ -218,3 +226,4 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **SD dump on the PCB:** 1-bit SDMMC1 is its own peripheral, so an SD writer task replaces the stream task as the `DUMP` consumer; the logger doesn't change and the file is the same page image. SDMMC1 CK = PC12 and CMD = PD2 are the breadboard NOR's SPI3 MOSI and CS: the PCB NOR must use other pins. Check the pins against the datasheet AF table.
 - **`stream.py` across a board reset:** `fw` deltas go negative (last − first), and the `seq` drop reads as one ~4e9 SEQ GAP plus a T GAP. Fix on its own branch: `seq` backwards ⇒ new segment + `FW REBOOT` event; `int1_edges` backwards ⇒ carry counter deltas, zero baseline; reboots count as a fault.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.
+- **Dump tool, step 7:** `t_us` wrap is only unit-tested (no image had uptime > 71.6 min); crit 6 needs a real power-cut image.

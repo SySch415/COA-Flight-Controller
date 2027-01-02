@@ -5,6 +5,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+pub mod attitude;
 pub mod bmp581;
 pub mod log;
 pub mod packet;

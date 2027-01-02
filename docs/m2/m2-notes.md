@@ -26,12 +26,12 @@ NUCLEO-F722ZE @ 216 MHz, LSM6DSV320X on SPI1, W25Q128JV on SPI3, BMP581 on SPI4,
 | ------------------------------------------ | ----------------------------------------------------------- | -------------------------------------------------------- |
 | Torn pages (prefix kept, rest 0xFF)        | Likely NOR supply: breakout has no decoupling               | 100 nF + 10 µF added; clean rerun, rate test still open  |
 | Dump lost ~47 % of pages                   | USB link on the PC front port                               | Dump through the hub                                     |
-| IMU single-sample spikes (1-bit shift)     | M1 bug: rare late reads cross the DRDY falling edge         | Open                                                     |
+| IMU single-sample spikes (1-bit shift)     | Unknown; likely breadboard signal integrity (see bit slip)  | Detector added in M3; checked on the PCB in M4           |
 | Stalls / slow wakes from timer alarms      | embassy-time alarm ISR + `schedule_wake` critical sections   | One deadline per loop, phase-locked logger (4b, 5a)      |
 
 ## Open
 
-- IMU bit slip, ~1 per 220k samples, and one ~3 ms IMU stall (`full.bin`): cause of the late reads unknown.
+- IMU bit slip, ~1 per 220k samples (cause unknown, see correction below), and one ~3 ms IMU stall (`full.bin`).
 - Torn-page rate with and without the caps (stress test) before the PCB order.
 - Details and the rest: [Carry forward](#carry-forward).
 
@@ -254,7 +254,7 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **Analyzer (`full2`, 70.8 s from before `start`, crit 1 and 5):** 945.245 Hz, wake 2.12–6.21 µs, jitter 6.46 µs p-p, INT1 → read end max 36.79 µs; 7 slow wakes, 6 in the known 160–170 µs baro-deadline cluster. SPI3: 6389 page programs, all 260 B, addresses +0x100 from page 1, 0 erase opcodes. `full.bin` capture (62.6 s) the same: 5930 programs, 0 erases.
 - **`t_us` wrap (`full.bin`, `full2.bin`):** crossed 2³² inside the session (`full.bin` at seq 4059887), `t_bad` 0, CSV unwrapped.
 - **Plots (crit 11):** `python3 tools/plot_log.py csv_dir [-s N] [--out png]`: gyro, accel, baro height + Pa, IMU and baro Δt histograms. `full2` s1: [full2_s1.png](full2_s1.png). Baro height −1.7 m over the run = room pressure +17 Pa.
-- **IMU bit slip (found in the plot):** 3 single-sample spikes in `full2` (111.0, 412.6, 503.1 s, e.g. az 1.86 g, gz −18 dps). The bytes from mid-burst on match the neighbour sample shifted left 1 bit: the M1 bug (DRDY pulse falls during the read, see m1-notes). Normal reads end ≤ 36.8 µs after INT1, inside the 65 µs pulse, so these reads started ~30–45 µs late; the 60–70 s captures never caught one (max wake 6.2 µs). ~1 per 220k samples. `read_errors` 0 and log CRCs pass: built from data that was already wrong.
+- **IMU bit slip (found in the plot):** 3 single-sample spikes in `full2` (111.0, 412.6, 503.1 s, e.g. az 1.86 g, gz −18 dps). The bytes from mid-burst on match the neighbour sample shifted left 1 bit: the M1 bug (DRDY pulse falls during the read, see m1-notes). Normal reads end ≤ 36.8 µs after INT1, inside the 65 µs pulse, so these reads started ~30–45 µs late; the 60–70 s captures never caught one (max wake 6.2 µs). **Correction (2027-01-01):** wrong. `dt` at all three spikes is 1058 µs, so the reads started on time, and the shift starts at a different byte each time (gz, az, ax). Not the M1 DRDY timing; likely breadboard signal integrity (unconfirmed). ~1 per 220k samples. `read_errors` 0 and log CRCs pass: built from data that was already wrong.
 
 ## Carry forward
 
@@ -275,7 +275,7 @@ Capture after the change (61.2 s, `--offset D4`): wake 2.33–6.04 µs, 6 slow w
 - **`stream.py` across a board reset:** `fw` deltas go negative (last − first), and the `seq` drop reads as one ~4e9 SEQ GAP plus a T GAP. Fix on its own branch: `seq` backwards ⇒ new segment + `FW REBOOT` event; `int1_edges` backwards ⇒ carry counter deltas, zero baseline; reboots count as a fault.
 - **BASEPRI critical sections (if the budget is exceeded):** mask only up to a ceiling so IMU IRQs stay enabled. Real design work; RTIC does this structurally.
 - **Torn pages (`cut.bin`, `full.bin`):** the firmware doesn't detect a short page program (`flash_errors` stays 0); only the dump does. Before the PCB order: whole-chip program + verify stress test in `nor_test.rs`, several passes with and without the caps, to measure the rate. Then a read-back verify after each program (~0.3 ms SPI per page), PCB NOR decoupling at the pin, and a power-cut test with a battery disconnect.
-- **IMU bit slip (M1 bug, rare late reads):** a read that crosses the DRDY falling edge comes back shifted 1 bit and passes every check. Find the late wakes: long capture (or analyzer trigger on INT1 → PF13 > 30 µs) to see what delays them. Remove the dependency: DRDY latched mode (INT1 stays high until read, check the LSM6DSV320X DS) or input-capture timing. Firmware: plausibility check per read (jump limit, or skip a read that starts > ~30 µs after INT1). Estimator: outlier rejection.
+- **IMU bit slip:** a shifted read passes every check (CRC, seq). Reads start on time (see correction above), so it is not the M1 DRDY timing. M3 adds a spike detector and counters; the root cause is checked on the PCB (M4 criterion 11). If spikes remain there: per-read context flags (NOR, baro, UART activity) and anomaly events; DRDY latched mode as an experiment (`DRDY_PULSED` = 0, CTRL4).
 - **IMU stall (`full.bin`, 680 s):** ~3 ms with the IMU task blocked, once in ~1.4 M samples, cause unknown. Did not repeat in `full2`. Watch fw `gaps` in every run.
 - **`page_program` has no timeout:** its SPI transaction (`common/src/w25q.rs`) waits unbounded; only `wait_ready` is bounded.
 - **No `FLASH_FULL` event:** the logger stops at the last page without writing `EVENT_FLASH_FULL` (no room), so a full image looks like a power cut at the last page. Flight log: reserve room for the event.

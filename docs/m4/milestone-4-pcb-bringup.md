@@ -16,7 +16,7 @@ No flights, no launch/apogee detection, no controller tuning.
 | ----------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | Power       | 2S LiPo (J1, WJ124 3.81 mm terminal) → AO4407A reverse-polarity → RY8336 buck → 3V3 | USB does not power the board: every bench session needs the pack or a bench supply |
 | Clock       | 8 MHz HSE crystal                                                                   | `HseMode::Oscillator`; same PLL as the Nucleo                                      |
-| IMU         | LSM6DSV320X on SPI1 (PA4–PA7), INT1 = PB0                                           | PB0 = TIM3_CH3: INT1 can be input-captured (bit-slip timestamp, M3 step 1)         |
+| IMU         | LSM6DSV320X on SPI1 (PA4–PA7), INT1 = PB0                                           | PB0 = TIM3_CH3: INT1 can be input-captured (exact sample timestamp)         |
 | Baro        | BMP581 on SPI2 (PB12–PB15), INT = PA8 (pin 41)                                      | Breadboard used SPI4                                                               |
 | NOR + radio | W25Q128 (CS PA2) and E22-900MM22S/SX1262 (CS PA15) share SPI3 (PC10, PC11, PB5)     | Radio is ground-only, so in flight the NOR has the bus alone                       |
 | SD          | microSD on SDMMC1, 1-bit (CK PC12, CMD PD2, D0 PC8)                                 | 4-bit impossible (PC10/PC11 are SPI3); 10k pull-ups on CMD, D0; DAT1/DAT2 open     |
@@ -68,7 +68,8 @@ Pyro firing in M4 is by bench command only, in a dedicated test state, with the 
 | 8   | Battery (M-12) | VBAT logged; reading within ±50 mV of a multimeter across 6.4–8.4 V                                                                     |
 | 9   | Pyro, safety   | No firing with the arm switch open (tested); gates off at power-up, on fault, and after IWDG (analyzer)                                 |
 | 10  | Pyro, function | Continuity reads open vs closed; fire pulse length measured; no MCU reset and no torn page while firing into a dummy load from the pack |
-| 11  | Tooling        | `coa-dump` and `plot_log.py` work on USB and SD dumps; VBAT and pyro events plotted                                                     |
+| 11  | IMU integrity  | 30-min logging run with 0 spikes (`SPIKES` counter and host search of the log agree); if spikes remain, add per-read context flags and anomaly events to find the cause |
+| 12  | Tooling        | `coa-dump` and `plot_log.py` work on USB and SD dumps; VBAT and pyro events plotted                                                     |
 
 ## Out of scope (later milestones)
 

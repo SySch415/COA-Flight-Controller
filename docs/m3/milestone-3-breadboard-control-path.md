@@ -34,7 +34,7 @@ One timer: both axes share the counter, so with compare preload on, both new com
 
 | Step | Work                                                                                                                                |
 | ---- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| 1    | IMU bit slip (M2 carry-forward): find the late reads that cross the DRDY falling edge, fix them, add an on-target detector          |
+| 1    | IMU bit slip (M2 carry-forward): `SpikeDetector` + `LONG_READS`/`SPIKES` counters in the IMU task (done); root cause deferred to M4 |
 | 2    | Attitude estimator in `common/`: strapdown quaternion integration + pad alignment (see Estimator), host-tested on M2 CSVs          |
 | 3    | Servo PWM output: safe state at power-up, on fault, after watchdog reset; IWDG enabled                                              |
 | 4    | Control task: estimator + controller stub + servo command on the IMU path; latency and CPU time measured                            |
@@ -55,7 +55,7 @@ Strapdown, no Kalman filter: in flight nothing measures attitude (accel reads th
 - State: quaternion + gyro bias, laid out like an error-state filter, so a measurement update can be added later without touching `propagate`.
 - Accel gate: accel feeds the estimator only in Pad; the state machine enforces it, not the estimator.
 - No magnetometer in the fusion. If the PCB gets one, log it raw first and judge from flight data.
-- Error budget is set by IMU-to-body alignment (M-6), scale factor, and clean samples (step 1), not by the filter: 0.05 dps bias gives ~0.15° over a 3 s boost.
+- Error budget is set by IMU-to-body alignment (M-6), scale factor, and clean samples, not by the filter (one 18 dps bit-slip spike adds ~0.02°): 0.05 dps bias gives ~0.15° over a 3 s boost.
 - Vertical channel (baro + accel, linear KF) is M5; it can be written early in `common/` and host-tested on M2 CSVs, but is not an M3 criterion.
 
 ## Task layout
@@ -83,7 +83,7 @@ The estimator runs on every IMU sample (945 Hz). The servo update rate is set by
 
 | #   | Criterion        | Pass condition                                                                                                            |
 | --- | ---------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| 1   | IMU integrity    | Root cause of the M2 bit slip documented; 30-min run with 0 shifted samples (on-target detector and host check agree)     |
+| 1   | IMU integrity    | Spike detector and counters in the IMU task; root cause and the 0-spike run move to M4 (PCB)                              |
 | 2   | Estimator, host  | Unit tests on synthetic rotations exact to f32 precision; on M2 static CSVs, drift after bias cal within M-2 (< 0.05 dps) |
 | 3   | Estimator, bench | Board fixed to a rectangular box, turned onto each face and back: at every rest, gyro-integrated attitude matches the accelerometer gravity direction within ±2°; back on the start face, closure error within ±2° |
 | 4   | CPU budget       | Estimator + controller time on target measured; IMU path still passes all M1 limits with it running                       |
@@ -104,6 +104,8 @@ The estimator runs on every IMU sample (945 Hz). The servo update rate is set by
 
 ## Known risks
 
+- **Bit slip deferred:** 1 spike per ~220k samples on the breadboard. Reads start on time (`t_us` in `full2`) and the shift lands on varying bytes, which points to breadboard signal integrity rather than the M1 DRDY timing. Not chased on the breadboard; checked on the PCB in M4.
+
 - **Servo current on the breadboard:** stall and step currents can brown out the logic. Separate supply, common ground at one point, and watch the NOR for torn pages (M2).
 - **IMU path budget:** the estimator adds f32 math to the highest-priority task. Measure the time before adding the controller; the read must still end inside the DRDY pulse.
 - **Servo deadband and slew:** cheap servos hide small commands and lag large ones. Measure on the rig before designing the controller around them.
@@ -111,7 +113,7 @@ The estimator runs on every IMU sample (945 Hz). The servo update rate is set by
 
 ## Deliverables
 
-- [ ] Bit-slip root cause and fix, with a 30-min clean run
+- [x] Bit-slip detector and counters (root cause deferred to M4)
 - [ ] Attitude estimator in `common/`, with host tests on synthetic and M2 data
 - [ ] Servo PWM driver with documented safe state and IWDG
 - [ ] Control task and state machine skeleton on target

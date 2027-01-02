@@ -3,6 +3,7 @@
 Status: Draft (2026-12-30)
 Phase: Custom PCB, bench only
 Prerequisite: Milestone 3 closed; PCB assembled
+Roadmap: [roadmap.md](../roadmap.md). Contributes the flight hardware; GNSS and PPS come on the next revision. Board mass counts against the liftoff mass allocation.
 
 ## Goal
 

@@ -3,6 +3,7 @@
 Status: Draft (2026-12-30)
 Phase: Ground tests, then flights on a finned carrier
 Prerequisite: Milestone 4 closed
+Roadmap: [roadmap.md](../roadmap.md). Contributes real flight logs, the vertical KF, and motor ignition from the FC. Log everything the landing ESKF will need.
 
 ## Goal
 

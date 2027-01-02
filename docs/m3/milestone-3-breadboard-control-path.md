@@ -3,6 +3,7 @@
 Status: Draft (2026-12-30)
 Phase: Breadboard + bench rig
 Prerequisite: Milestone 2 closed
+Roadmap: [roadmap.md](../roadmap.md). Contributes the attitude pipeline, reused as the ESKF nominal state for the landing.
 
 ## Goal
 
@@ -45,7 +46,7 @@ One timer: both axes share the counter, so with compare preload on, both new com
 
 ## Estimator
 
-Strapdown, no Kalman filter: in flight nothing measures attitude (accel reads thrust + drag, not gravity; no mag, no GNSS), so a filter would only run its prediction step.
+Strapdown, no Kalman filter: during the burn nothing measures attitude (accel reads thrust + drag, not gravity; no mag; GNSS on the next PCB revision gives position and velocity, not attitude, and is too slow and late for the burn), so a filter would only run its prediction step. The landing needs a full ESKF on descent (roadmap, Estimation by phase); this strapdown is its nominal propagation.
 
 | Phase        | Input                       | Work                                                                       |
 | ------------ | --------------------------- | -------------------------------------------------------------------------- |
@@ -55,7 +56,7 @@ Strapdown, no Kalman filter: in flight nothing measures attitude (accel reads th
 - State: quaternion + gyro bias, laid out like an error-state filter, so a measurement update can be added later without touching `propagate`.
 - Accel gate: accel feeds the estimator only in Pad; the state machine enforces it, not the estimator.
 - No magnetometer in the fusion. If the PCB gets one, log it raw first and judge from flight data.
-- Error budget is set by IMU-to-body alignment (M-6), scale factor, and clean samples, not by the filter (one 18 dps bit-slip spike adds ~0.02°): 0.05 dps bias gives ~0.15° over a 3 s boost.
+- Error budget is set by IMU-to-body alignment (M-6), scale factor, and clean samples, not by the filter (one 18 dps bit-slip spike adds ~0.02°): 0.05 dps bias gives ~0.15° over a 3 s boost, but ~1° over the ~20 s G8ST burn (roadmap, open question 6).
 - Vertical channel (baro + accel, linear KF) is M5; it can be written early in `common/` and host-tested on M2 CSVs, but is not an M3 criterion.
 
 ## Task layout

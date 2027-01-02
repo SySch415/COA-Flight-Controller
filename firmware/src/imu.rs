@@ -2,6 +2,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use common::spike::SpikeDetector;
 use common::{ImuSample, WakeStats};
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::gpio::Output;
@@ -181,6 +182,14 @@ const BURST_LEN: usize = 15;
 pub static READ_ERRORS: AtomicU32 = AtomicU32::new(0);
 /// Longest burst read since main last cleared it, µs.
 pub static READ_US_MAX: AtomicU32 = AtomicU32::new(0);
+
+/// Reads longer than this count as long: warns before the read can reach
+/// the DRDY falling edge (65 µs after INT1).
+const LONG_READ_US: u32 = 40;
+/// Reads longer than `LONG_READ_US`.
+pub static LONG_READS: AtomicU32 = AtomicU32::new(0);
+/// Single-sample outliers seen by `SpikeDetector` (bench diagnostics).
+pub static SPIKES: AtomicU32 = AtomicU32::new(0);
 /// One 14-byte burst from 0x20: temperature, gyro XYZ, accel XYZ.
 /// Returns (temp, gyro, accel) in raw counts.
 async fn read_burst(spi: &mut ImuSpi) -> Result<(i16, [i16; 3], [i16; 3]), ImuError> {
@@ -214,6 +223,7 @@ pub async fn imu_task(
 ) {
     let mut seq: u32 = 0;
     let mut prev_wake: Option<u64> = None;
+    let mut spikes = SpikeDetector::new();
 
     loop {
         if with_timeout(INT1_TIMEOUT, int1.wait_for_rising_edge())
@@ -233,6 +243,9 @@ pub async fn imu_task(
 
         INT1_EDGES.fetch_add(1, Ordering::Relaxed);
         READ_US_MAX.fetch_max(read_us, Ordering::Relaxed);
+        if read_us > LONG_READ_US {
+            LONG_READS.fetch_add(1, Ordering::Relaxed);
+        }
 
         WAKE.record(&mut prev_wake, t_wake.as_micros(), period_us);
         #[cfg(feature = "timer-load")]
@@ -255,6 +268,9 @@ pub async fn imu_task(
                     stream::DROPS.fetch_add(1, Ordering::Relaxed);
                 }
                 logger::IMU.try_push(sample);
+                if spikes.push(sample).is_some() {
+                    SPIKES.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Err(_) => {
                 READ_ERRORS.fetch_add(1, Ordering::Relaxed);
